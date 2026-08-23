@@ -276,6 +276,65 @@ static void test_masque_decode_hostport(void)
     h2o_mem_clear_pool(&pool);
 }
 
+struct udp_capsule_test_ctx {
+    size_t count;
+    uint8_t data[32];
+    size_t data_size;
+};
+
+static void on_udp_capsule(void *_ctx, h2o_iovec_t datagram)
+{
+    struct udp_capsule_test_ctx *ctx = _ctx;
+    assert(datagram.len <= sizeof(ctx->data));
+    memcpy(ctx->data, datagram.base, datagram.len);
+    ctx->data_size = datagram.len;
+    ++ctx->count;
+}
+
+static void test_udp_capsule_decoder(void)
+{
+    struct udp_capsule_test_ctx ctx = {};
+    struct st_udp_capsule_decoder_t decoder;
+    udp_capsule_decoder_init(&decoder, on_udp_capsule, &ctx);
+
+    uint8_t encoded[H2O_CAPSULE_HEADER_MAX_SIZE + 4];
+    size_t encoded_length = h2o_capsule_encode_header(encoded, 0, 3);
+    memcpy(encoded + encoded_length, "abc", 3);
+    encoded_length += 3;
+    for (size_t off = 0; off != encoded_length; ++off) {
+        const uint8_t *src = encoded + off;
+        ok(h2o_capsule_parser_feed(&decoder.parser, &src, src + 1, 0) == H2O_CAPSULE_PARSER_OK);
+        ok(src == encoded + off + 1);
+    }
+    ok(ctx.count == 1);
+    ok(ctx.data_size == 3);
+    ok(memcmp(ctx.data, "abc", 3) == 0);
+    ok(decoder.datagram->size == 0);
+
+    encoded_length = h2o_capsule_encode_header(encoded, H2O_CAPSULE_MAX_VALUE, H2O_CAPSULE_MAX_VALUE);
+    memcpy(encoded + encoded_length, "skip", 4);
+    encoded_length += 4;
+    const uint8_t *src = encoded;
+    ok(h2o_capsule_parser_feed(&decoder.parser, &src, encoded + encoded_length, 0) == H2O_CAPSULE_PARSER_OK);
+    ok(src == encoded + encoded_length);
+    ok(decoder.datagram->size == 0);
+    ok(decoder.parser.remaining == H2O_CAPSULE_MAX_VALUE - 4);
+    ok(ctx.count == 1);
+
+    udp_capsule_decoder_dispose(&decoder);
+
+    ctx = (struct udp_capsule_test_ctx){};
+    udp_capsule_decoder_init(&decoder, on_udp_capsule, &ctx);
+    encoded_length = h2o_capsule_encode_header(encoded, 0, UDP_DATAGRAM_CAPSULE_MAX_SIZE + 1);
+    src = encoded;
+    ok(h2o_capsule_parser_feed(&decoder.parser, &src, encoded + encoded_length, 0) ==
+       H2O_CAPSULE_PARSER_CALLBACK_FAILURE);
+    ok(src == encoded + encoded_length);
+    ok(decoder.datagram->size == 0);
+    ok(ctx.count == 0);
+    udp_capsule_decoder_dispose(&decoder);
+}
+
 static void add_ipv4_dest_addr(struct st_connect_generator_t *self, uint32_t ip, uint16_t port)
 {
     struct st_server_address_t *addr = &self->server_addresses.list[self->server_addresses.size];
@@ -413,4 +472,5 @@ void test_lib__handler__connect_c()
     subtest("get_next_server_address_for_connect", test_get_next_server_address_for_connect);
     subtest("acl_port_range", test_acl_port_range);
     subtest("acl_legacy_format", test_acl_legacy_format);
+    subtest("udp_capsule_decoder", test_udp_capsule_decoder);
 }

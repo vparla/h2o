@@ -610,6 +610,18 @@ void do_read_stop(h2o_socket_t *_sock)
     link_to_statechanged(sock);
 }
 
+void do_shutdown_write(h2o_socket_t *_sock)
+{
+    struct st_h2o_evloop_socket_t *sock = (struct st_h2o_evloop_socket_t *)_sock;
+    int ret;
+
+    while ((ret = shutdown(sock->fd, SHUT_WR)) == -1 && errno == EINTR)
+        ;
+    sock->super._shutdown_write.error = ret == 0 ? NULL : h2o_socket_error_io;
+    sock->_flags |= H2O_SOCKET_FLAG_IS_SHUTDOWN_WRITE_NOTIFY;
+    link_to_pending(sock);
+}
+
 void h2o_socket_dont_read(h2o_socket_t *_sock, int dont_read)
 {
     struct st_h2o_evloop_socket_t *sock = (struct st_h2o_evloop_socket_t *)_sock;
@@ -867,6 +879,16 @@ static void run_socket(struct st_h2o_evloop_socket_t *sock)
             sock->_flags &= ~(H2O_SOCKET_FLAG_IS_CONNECTING | H2O_SOCKET_FLAG_IS_CONNECTING_CONNECTED);
         }
         on_write_complete(&sock->super, err);
+    }
+
+    if ((sock->_flags & H2O_SOCKET_FLAG_IS_DISPOSED) != 0)
+        return;
+
+    if ((sock->_flags & H2O_SOCKET_FLAG_IS_SHUTDOWN_WRITE_NOTIFY) != 0) {
+        sock->_flags &= ~H2O_SOCKET_FLAG_IS_SHUTDOWN_WRITE_NOTIFY;
+        const char *err = sock->super._shutdown_write.error;
+        sock->super._shutdown_write.error = NULL;
+        on_shutdown_write_complete(&sock->super, err);
     }
 }
 

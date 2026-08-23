@@ -69,6 +69,7 @@ struct st_h2o_http1_conn_t {
     uint64_t _req_index;
     size_t _prevreqlen;
     size_t _unconsumed_request_size;
+    unsigned _req_read_closed : 1;
     struct st_h2o_http1_req_entity_reader *_req_entity_reader;
     struct st_h2o_http1_finalostream_t _ostr_final;
     struct {
@@ -118,6 +119,7 @@ static void init_request(struct st_h2o_http1_conn_t *conn)
     }
     assert(conn->req_body == NULL);
     h2o_init_request(&conn->req, &conn->super, NULL);
+    conn->_req_read_closed = 0;
 
     ++conn->_req_index;
     conn->req._ostr_top = &conn->_ostr_final.super;
@@ -580,7 +582,12 @@ static void proceed_request(h2o_req_t *req, const char *errstr)
     assert(conn->req.entity.len == conn->req_body->size);
     h2o_buffer_consume(&conn->req_body, conn->req_body->size);
 
-    resume_request_read(conn);
+    if (conn->_req_read_closed) {
+        assert(conn->req.is_tunnel_req);
+        handle_one_body_fragment(conn, 0, 0, 1);
+    } else {
+        resume_request_read(conn);
+    }
 }
 
 static int write_req_non_streaming(void *_req, int is_end_stream)
@@ -783,6 +790,16 @@ void reqread_on_read(h2o_socket_t *sock, const char *err)
     struct st_h2o_http1_conn_t *conn = sock->data;
 
     if (err != NULL) {
+        if (err == h2o_socket_error_closed && conn->req.is_tunnel_req && conn->_req_entity_reader != NULL) {
+            conn->_req_read_closed = 1;
+            clear_timeouts(conn);
+            h2o_socket_read_stop(conn->sock);
+            if (conn->sock->input->size != 0)
+                conn->_req_entity_reader->handle_incoming_entity(conn);
+            else
+                handle_one_body_fragment(conn, 0, 0, 1);
+            return;
+        }
         close_connection(conn, 1);
         return;
     }

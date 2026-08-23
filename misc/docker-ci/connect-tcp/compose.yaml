@@ -1,0 +1,88 @@
+name: h2o-connect-tcp
+
+x-runtime: &runtime
+  read_only: true
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  tmpfs:
+    - /tmp:rw,noexec,nosuid,nodev,size=64m
+  pids_limit: 128
+  restart: "no"
+
+services:
+  client:
+    <<: *runtime
+    build:
+      context: ../../..
+      dockerfile: misc/docker-ci/connect-tcp/Dockerfile
+      target: client
+    image: h2o-connect-tcp-client:local
+    networks:
+      client_proxy:
+        ipv4_address: 172.30.0.10
+    mem_limit: 512m
+    cpus: 1.0
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import pathlib; assert pathlib.Path('/opt/connect-tcp/run-tests.py').is_file()"]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+
+  proxy:
+    <<: *runtime
+    build:
+      context: ../../..
+      dockerfile: misc/docker-ci/connect-tcp/Dockerfile
+      target: proxy
+    image: h2o-connect-tcp-proxy:local
+    networks:
+      client_proxy:
+        ipv4_address: 172.30.0.20
+      proxy_private:
+        ipv4_address: 172.31.0.20
+    mem_limit: 512m
+    cpus: 2.0
+    depends_on:
+      mock-tcp-private-resource:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import socket; socket.create_connection(('127.0.0.1', 8080), 1).close()"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  mock-tcp-private-resource:
+    <<: *runtime
+    build:
+      context: ../../..
+      dockerfile: misc/docker-ci/connect-tcp/Dockerfile
+      target: resource
+    image: h2o-connect-tcp-resource:local
+    networks:
+      proxy_private:
+        ipv4_address: 172.31.0.10
+    mem_limit: 256m
+    cpus: 1.0
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - "import socket; s=socket.create_connection(('127.0.0.1',9443),1); s.sendall(b'MODE health\\n'); assert s.recv(2)==b'OK'; s.close()"
+      interval: 2s
+      timeout: 2s
+      retries: 20
+
+networks:
+  client_proxy:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+  proxy_private:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.31.0.0/24

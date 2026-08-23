@@ -4,8 +4,7 @@ This directory contains code and test data for fuzz testing h2o with LLVM's [Lib
 
 ## Building the test drivers
 
-To build the fuzz test drivers, pass `-DBUILD_FUZZER=ON` to `cmake`. This this will instrument `libh2o`, and build fuzz test driver programs for both HTTP/1 and HTTP/2: `h2o-fuzzer-http1` and
-  `h2o-fuzzer-http2`, respectively. Note that you must have a version of LLVM Clang installed that supports LibFuzzer in order for this build to succeed.
+To build the fuzz test drivers, pass `-DBUILD_FUZZER=ON` to `cmake`. This instruments `libh2o` and builds fuzz test driver programs for HTTP/1, HTTP/2, HTTP/3, URLs, and Capsule Protocol. The Capsule target is named `h2o-fuzzer-capsule`. Note that you must have a version of LLVM Clang installed that supports LibFuzzer in order for this build to succeed.
 
 ## Test corpus information
 
@@ -33,6 +32,8 @@ You will likely want to tailor fuzzer options to your execution environment, but
 HTTP/1: `ASAN_OPTIONS=detect_leaks=0 ./h2o-fuzzer-http1 -max_len=$((16 * 1024 )) -dict=fuzz/http.dict fuzz/http1-corpus`
 
 HTTP/2: `ASAN_OPTIONS=detect_leaks=0 ./h2o-fuzzer-http2 -max_len=$((16 * 1024 )) -dict=fuzz/http.dict fuzz/http2-corpus`
+
+Capsule Protocol smoke test: `ASAN_OPTIONS=detect_leaks=0 ./h2o-fuzzer-capsule -runs=10000`
 
 The fuzzer looks at `H2O_FUZZER_CLIENT_TIMEOUT` in order to configure the
 client thread event loop timeout in milli-seconds. It defaults to 10 ms.
