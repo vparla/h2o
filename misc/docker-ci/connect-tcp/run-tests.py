@@ -2,25 +2,48 @@
 
 import hashlib
 import json
+import os
 import re
+import select
 import socket
 import subprocess
 import sys
+import time
 
 
 RESOURCE_HOST = "mock-tcp-private-resource"
 RESOURCE_IP = "172.31.0.10"
 RESOURCE_PORT = 9443
+RESOURCE_UDP_PORT = 9444
 PROXY_HOST = "proxy"
+LARGE_STREAM_SIZE = 2 * 1024 * 1024
 
 
 def fail(message, completed=None):
     print(f"not ok - {message}", file=sys.stderr)
     if completed is not None:
         print(f"exit: {completed.returncode}", file=sys.stderr)
-        print(f"stdout: {completed.stdout!r}", file=sys.stderr)
-        print(f"stderr: {completed.stderr!r}", file=sys.stderr)
+        print(f"stdout: {summarize_blob(completed.stdout)}", file=sys.stderr)
+        print(f"stderr: {summarize_blob(completed.stderr)}", file=sys.stderr)
     raise SystemExit(1)
+
+
+def summarize_blob(blob):
+    prefix = blob[:64].hex()
+    suffix = blob[-64:].hex() if len(blob) > 64 else ""
+    return f"length={len(blob)} sha256={hashlib.sha256(blob).hexdigest()} prefix={prefix} suffix={suffix}"
+
+
+def encode_quicint(value):
+    if value < 0 or value > (1 << 62) - 1:
+        raise ValueError(value)
+    if value < 1 << 6:
+        return value.to_bytes(1, "big")
+    if value < 1 << 14:
+        return (value | 0x4000).to_bytes(2, "big")
+    if value < 1 << 30:
+        return (value | 0x80000000).to_bytes(4, "big")
+    return (value | 0xC000000000000000).to_bytes(8, "big")
 
 
 def assert_client_isolated():
@@ -42,7 +65,7 @@ def assert_client_isolated():
     print("ok - client cannot resolve or directly reach the private resource")
 
 
-def run_connect(protocol, session, body, command="reply-after-fin"):
+def run_connect(protocol, session, body, command="reply-after-fin", timeout=20):
     if protocol == "h1":
         options = ["-k", "-x", f"http://{PROXY_HOST}:8080"]
     elif protocol == "h2":
@@ -54,7 +77,7 @@ def run_connect(protocol, session, body, command="reply-after-fin"):
 
     request = f"MODE {command} {session}\n".encode() + body
     argv = ["/opt/connect-tcp/h2o-httpclient", *options, "-m", "CONNECT", f"{RESOURCE_HOST}:{RESOURCE_PORT}"]
-    completed = subprocess.run(argv, input=request, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+    completed = subprocess.run(argv, input=request, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
     if completed.returncode != 0:
         fail(f"{protocol} CONNECT failed", completed)
     status_line = completed.stderr.splitlines()[0] if completed.stderr else b""
@@ -74,21 +97,113 @@ def assert_reply_after_fin():
 def assert_resource_records():
     expected_hash = hashlib.sha256(b"hello").hexdigest()
     for session in ("h1", "h2", "h3"):
+        record = wait_for_resource_record(session)
+        if record != {"bytes": 5, "sha256": expected_hash}:
+            fail(f"resource recorded unexpected data for {session}")
+    print("ok - proxy reached the resource and all session byte counts and hashes match")
+
+
+def wait_for_resource_record(session, timeout=5):
+    deadline = time.monotonic() + timeout
+    while True:
         completed = run_connect("h1", f"query-{session}", b"", command=f"query:{session}")
         try:
             record = json.loads(completed.stdout)
         except (UnicodeDecodeError, json.JSONDecodeError):
             fail(f"resource returned an invalid record for {session}", completed)
-        if record != {"bytes": 5, "sha256": expected_hash}:
-            fail(f"resource recorded unexpected data for {session}", completed)
-    print("ok - proxy reached the resource and all session byte counts and hashes match")
+        if record is not None:
+            return record
+        if time.monotonic() >= deadline:
+            fail(f"resource did not publish a record for {session}", completed)
+        time.sleep(0.05)
+
+
+def run_connect_udp(protocol, payload):
+    if protocol == "h2":
+        options = ["-2", "100"]
+    elif protocol == "h3":
+        options = ["-3", "100"]
+    else:
+        raise ValueError(protocol)
+
+    capsule = encode_quicint(0) + encode_quicint(len(payload) + 1) + b"\0" + payload
+    url = f"https://{PROXY_HOST}:8443/.well-known/masque/udp/{RESOURCE_HOST}/{RESOURCE_UDP_PORT}/"
+    argv = ["/opt/connect-tcp/h2o-httpclient", "--upgrade", "connect-udp", "-k", *options, "-m", "CONNECT", url]
+    process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    process.stdin.write(capsule)
+    process.stdin.flush()
+
+    received = bytearray()
+    deadline = time.monotonic() + 30
+    while len(received) < len(capsule):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([process.stdout], [], [], remaining)[0]:
+            break
+        chunk = os.read(process.stdout.fileno(), len(capsule) - len(received))
+        if not chunk:
+            break
+        received.extend(chunk)
+
+    process.stdin.close()
+    process.stdin = None
+    try:
+        stdout_tail, stderr = process.communicate(timeout=10)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        stdout_tail, stderr = process.communicate()
+    completed = subprocess.CompletedProcess(argv, process.returncode, bytes(received) + stdout_tail, stderr)
+    if completed.returncode != 0:
+        fail(f"{protocol} CONNECT-UDP failed", completed)
+    status_line = completed.stderr.splitlines()[0] if completed.stderr else b""
+    if re.match(rb"^HTTP/\S+ 200(?: |$)", status_line) is None:
+        fail(f"{protocol} CONNECT-UDP did not return 200", completed)
+    if completed.stdout != capsule:
+        fail(f"{protocol} CONNECT-UDP corrupted the datagram", completed)
+
+
+def assert_udp_payloads():
+    run_connect_udp("h2", b"u" * 2048)
+    print("ok - h2 stream Capsules proxy a 2048-byte UDP datagram across a 1500-byte MTU network")
+    run_connect_udp("h2", bytes(range(256)) * 234 + bytes(range(96)))
+    print("ok - h2 stream Capsules proxy a 60000-byte UDP datagram")
+    run_connect_udp("h3", b"q" * 1200)
+    print("ok - h3 QUIC proxies a 1200-byte UDP datagram within the negotiated limit")
+
+
+def assert_large_bidirectional_streams():
+    upload = bytes(range(256)) * (LARGE_STREAM_SIZE // 256)
+    expected_download = b"0123456789abcdef" * (LARGE_STREAM_SIZE // 16)
+    upload_record = {"bytes": len(upload), "sha256": hashlib.sha256(upload).hexdigest()}
+
+    for protocol in ("h2", "h3"):
+        session = f"large-{protocol}"
+        completed = run_connect(
+            protocol,
+            session,
+            upload,
+            command=f"large-stream:{LARGE_STREAM_SIZE}",
+            timeout=60,
+        )
+        if len(completed.stdout) != len(expected_download) or hashlib.sha256(completed.stdout).digest() != hashlib.sha256(
+            expected_download
+        ).digest():
+            fail(f"{protocol} corrupted the large reverse stream", completed)
+        print(f"ok - {protocol} proxies a 2 MiB bidirectional stream and preserves half-close")
+
+        record = wait_for_resource_record(session)
+        if record != upload_record:
+            fail(f"{protocol} corrupted the large upload")
+
+    print("ok - resource byte counts and hashes match for both large uploads")
 
 
 def main():
     assert_client_isolated()
     assert_reply_after_fin()
     assert_resource_records()
-    print("1..5")
+    assert_large_bidirectional_streams()
+    assert_udp_payloads()
+    print("1..11")
 
 
 if __name__ == "__main__":

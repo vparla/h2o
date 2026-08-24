@@ -49,9 +49,10 @@ def save_record(session, body):
 
 def send_large(conn, length):
     pattern = b"0123456789abcdef"
+    block = pattern * 4096
     remaining = length
     while remaining:
-        chunk = pattern[: min(len(pattern), remaining)]
+        chunk = block[: min(len(block), remaining)]
         conn.sendall(chunk)
         remaining -= len(chunk)
 
@@ -100,11 +101,22 @@ def handle(conn):
         conn.close()
 
 
+def serve_udp(listen, port):
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as listener:
+        listener.bind((listen, port))
+        while True:
+            datagram, peer = listener.recvfrom(65535)
+            listener.sendto(datagram, peer)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--listen", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=9443)
+    parser.add_argument("--udp-port", type=int, default=9444)
     args = parser.parse_args()
+
+    threading.Thread(target=serve_udp, args=(args.listen, args.udp_port), daemon=True).start()
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

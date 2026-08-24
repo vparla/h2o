@@ -669,7 +669,7 @@ int h2o_socket_shutdown_write(h2o_socket_t *sock, h2o_socket_cb cb)
     int fd, socket_type;
     socklen_t socket_type_size = sizeof(socket_type);
 
-    if (sock->_shutdown_write.state != SHUTDOWN_WRITE_STATE_OPEN || sock->ssl != NULL || cb == NULL ||
+    if (sock == NULL || sock->_shutdown_write.state != SHUTDOWN_WRITE_STATE_OPEN || sock->ssl != NULL || cb == NULL ||
         (fd = h2o_socket_get_fd(sock)) == -1 ||
         getsockopt(fd, SOL_SOCKET, SO_TYPE, &socket_type, &socket_type_size) != 0 || socket_type != SOCK_STREAM)
         return -1;

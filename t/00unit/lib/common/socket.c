@@ -341,6 +341,8 @@ static h2o_socket_t *socket_lifecycle_import(h2o_loop_t *loop, int fd)
 
 static void test_shutdown_write_and_reset(void)
 {
+    ok(h2o_socket_shutdown_write(NULL, socket_lifecycle_on_shutdown) == -1);
+
     h2o_loop_t *loop = socket_lifecycle_create_loop();
     int fd, peer_fd;
     socket_lifecycle_create_tcp_pair(&fd, &peer_fd);

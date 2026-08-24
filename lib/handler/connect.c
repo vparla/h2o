@@ -123,7 +123,7 @@ struct st_connect_generator_t {
                 h2o_timer_t delayed;
             } egress;
             struct {
-                char buf[UDP_CHUNK_OVERHEAD + 1500];
+                char buf[UDP_CHUNK_OVERHEAD + UDP_DATAGRAM_CAPSULE_MAX_SIZE];
             } ingress;
             /**
              * if using draft-03 style encoding rather than RFC 9298
@@ -733,17 +733,30 @@ static int tcp_start_connect(struct st_connect_generator_t *self, struct st_serv
     return 1;
 }
 
-static void udp_write_core(struct st_connect_generator_t *self, h2o_iovec_t datagram)
+static const uint8_t udp_empty_datagram = 0;
+
+static int udp_decode_datagram_payload(h2o_iovec_t datagram, int is_draft03, h2o_iovec_t *payload)
 {
-    const uint8_t *src = (const uint8_t *)datagram.base, *end = src + datagram.len;
+    const uint8_t *src = datagram.len != 0 ? (const uint8_t *)datagram.base : &udp_empty_datagram;
+    const uint8_t *end = src + datagram.len;
 
     /* When using RFC 9298, the payload starts with a Context ID; drop anything other than UDP packets.
      * TODO: propagate error when decoding fails? */
-    if (!self->udp.is_draft03 && (ptls_decode_quicint(&src, end)) != 0)
+    if (!is_draft03 && (ptls_decode_quicint(&src, end)) != 0)
+        return 0;
+
+    *payload = h2o_iovec_init(src, end - src);
+    return 1;
+}
+
+static void udp_write_core(struct st_connect_generator_t *self, h2o_iovec_t datagram)
+{
+    h2o_iovec_t payload;
+    if (!udp_decode_datagram_payload(datagram, self->udp.is_draft03, &payload))
         return;
 
-    H2O_PROBE_REQUEST(CONNECT_UDP_WRITE, self->src_req, end - src);
-    while (send(h2o_socket_get_fd(self->sock), src, end - src, 0) == -1 && errno == EINTR)
+    H2O_PROBE_REQUEST(CONNECT_UDP_WRITE, self->src_req, payload.len);
+    while (send(h2o_socket_get_fd(self->sock), payload.base, payload.len, 0) == -1 && errno == EINTR)
         ;
 }
 
