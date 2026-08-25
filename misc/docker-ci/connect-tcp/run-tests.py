@@ -120,8 +120,33 @@ def assert_resource_half_close_and_reset():
             fail(f"resource record did not match {protocol} server-half-close input")
         print(f"ok - {protocol} delivered the response and matched the target record")
 
-    for protocol in ("h1", "h2", "h3"):
-        request = f"MODE rst reset-{protocol}\n".encode()
+    # Leave data unread by the resource so that SO_LINGER produces a deterministic reset instead of racing with a clean FIN.
+    request = b"MODE rst reset-h1\n" + b"x" * (128 * 1024)
+    with socket.create_connection((PROXY_HOST, 8080), timeout=20) as conn:
+        conn.sendall(
+            f"CONNECT {RESOURCE_HOST}:{RESOURCE_PORT} HTTP/1.1\r\nHost: {RESOURCE_HOST}:{RESOURCE_PORT}\r\n\r\n".encode()
+        )
+        response = bytearray()
+        while b"\r\n\r\n" not in response:
+            chunk = conn.recv(4096)
+            if not chunk:
+                fail("h1 CONNECT closed before returning response headers")
+            response.extend(chunk)
+        if re.match(rb"^HTTP/1\.[01] 200(?: |\r)", response) is None:
+            fail("h1 CONNECT did not return 200 before the resource reset")
+        try:
+            conn.sendall(request)
+            conn.shutdown(socket.SHUT_WR)
+            while conn.recv(65536):
+                pass
+        except (ConnectionResetError, BrokenPipeError):
+            pass
+        else:
+            fail("h1 treated a resource reset as a clean FIN")
+    print("ok - h1 propagates a resource reset as failure")
+
+    for protocol in ("h2", "h3"):
+        request = f"MODE rst reset-{protocol}\n".encode() + b"x" * (128 * 1024)
         argv = [
             "/opt/connect-tcp/h2o-httpclient",
             *connect_options(protocol),

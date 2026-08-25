@@ -102,6 +102,10 @@ struct st_connect_generator_t {
      */
     unsigned read_closed : 1;
     /**
+     * set when the read side is being closed due to an error
+     */
+    unsigned read_error : 1;
+    /**
      * if socket has been closed
      */
     unsigned socket_closed : 1;
@@ -121,6 +125,7 @@ struct st_connect_generator_t {
             struct {
                 struct st_udp_capsule_decoder_t decoder;
                 h2o_timer_t delayed;
+                unsigned error : 1;
             } egress;
             struct {
                 char *buf;
@@ -301,9 +306,12 @@ static int close_socket(struct st_connect_generator_t *self)
     return send_inflight;
 }
 
-static void close_readwrite(struct st_connect_generator_t *self)
+static void close_readwrite(struct st_connect_generator_t *self, int is_error)
 {
     int send_inflight = 0;
+
+    if (is_error)
+        self->read_error = 1;
 
     if (self->sock != NULL)
         send_inflight = close_socket(self);
@@ -318,7 +326,7 @@ static void close_readwrite(struct st_connect_generator_t *self)
     if (!self->read_closed && !send_inflight) {
         h2o_timer_link(get_loop(self), 0, &self->timeout);
         self->read_closed = 1;
-        h2o_send(self->src_req, NULL, 0, H2O_SEND_STATE_FINAL);
+        h2o_send(self->src_req, NULL, 0, self->read_error ? H2O_SEND_STATE_ERROR : H2O_SEND_STATE_FINAL);
         return;
     }
 
@@ -335,7 +343,7 @@ static void on_io_timeout(h2o_timer_t *timer)
 {
     struct st_connect_generator_t *self = H2O_STRUCT_FROM_MEMBER(struct st_connect_generator_t, timeout, timer);
     H2O_PROBE_REQUEST0(CONNECT_IO_TIMEOUT, self->src_req);
-    close_readwrite(self);
+    close_readwrite(self, 1);
 }
 
 static void reset_io_timeout(struct st_connect_generator_t *self)
@@ -579,13 +587,13 @@ static void tcp_on_shutdown_write_complete(h2o_socket_t *_sock, const char *err)
 
     if (err != NULL) {
         H2O_PROBE_REQUEST(CONNECT_TCP_WRITE_ERROR, self->src_req, err);
-        close_readwrite(self);
+        close_readwrite(self, 1);
         return;
     }
 
     reset_io_timeout(self);
     if (self->read_closed)
-        close_readwrite(self);
+        close_readwrite(self, 0);
 }
 
 static void tcp_on_write_complete(h2o_socket_t *_sock, const char *err)
@@ -594,7 +602,7 @@ static void tcp_on_write_complete(h2o_socket_t *_sock, const char *err)
 
     if (err != NULL) {
         H2O_PROBE_REQUEST(CONNECT_TCP_WRITE_ERROR, self->src_req, err);
-        close_readwrite(self);
+        close_readwrite(self, 1);
         return;
     }
 
@@ -637,7 +645,7 @@ static int tcp_write(void *_self, int is_end_stream)
     if (self->sock != NULL && !h2o_socket_is_writing(self->sock)) {
         tcp_do_write(self);
         if (is_end_stream && h2o_socket_shutdown_write(self->sock, tcp_on_shutdown_write_complete) != 0) {
-            close_readwrite(self);
+            close_readwrite(self, 1);
             return 1;
         }
     }
@@ -659,7 +667,7 @@ static void tcp_on_read(h2o_socket_t *_sock, const char *err)
     } else if (err == h2o_socket_error_closed) {
         H2O_PROBE_REQUEST(CONNECT_TCP_READ_ERROR, self->src_req, err);
         if (self->write_closed) {
-            close_readwrite(self);
+            close_readwrite(self, 0);
             return;
         }
         /* unidirectional close is signalled using H2O_SEND_STATE_FINAL, but the write side remains open */
@@ -668,7 +676,7 @@ static void tcp_on_read(h2o_socket_t *_sock, const char *err)
         h2o_send(self->src_req, NULL, 0, H2O_SEND_STATE_FINAL);
     } else {
         H2O_PROBE_REQUEST(CONNECT_TCP_READ_ERROR, self->src_req, err);
-        close_readwrite(self);
+        close_readwrite(self, 1);
     }
 }
 
@@ -684,7 +692,7 @@ static void tcp_on_proceed(h2o_generator_t *_self, h2o_req_t *req)
         h2o_socket_read_start(self->sock, tcp_on_read);
     } else {
         self->read_closed = 1;
-        h2o_send(self->src_req, NULL, 0, H2O_SEND_STATE_FINAL);
+        h2o_send(self->src_req, NULL, 0, self->read_error ? H2O_SEND_STATE_ERROR : H2O_SEND_STATE_FINAL);
     }
 }
 
@@ -827,7 +835,7 @@ static void udp_write_stream_complete_delayed(h2o_timer_t *_timer)
     struct st_connect_generator_t *self = H2O_STRUCT_FROM_MEMBER(struct st_connect_generator_t, udp.egress.delayed, _timer);
 
     if (self->write_closed) {
-        close_readwrite(self);
+        close_readwrite(self, self->udp.egress.error);
         return;
     }
 
@@ -843,8 +851,10 @@ static void udp_do_write_stream(struct st_connect_generator_t *self, h2o_iovec_t
     const uint8_t *end = src + chunk.len;
     h2o_capsule_parser_result_t result =
         h2o_capsule_parser_feed(&self->udp.egress.decoder.parser, &src, end, is_end_stream);
-    if (result != H2O_CAPSULE_PARSER_OK)
+    if (result != H2O_CAPSULE_PARSER_OK) {
+        self->udp.egress.error = 1;
         self->write_closed = 1;
+    }
 
     h2o_timer_link(get_loop(self), 0, &self->udp.egress.delayed);
 }
@@ -884,7 +894,7 @@ static void udp_on_read(h2o_socket_t *_sock, const char *err)
     struct st_connect_generator_t *self = _sock->data;
 
     if (err != NULL) {
-        close_readwrite(self);
+        close_readwrite(self, 1);
         return;
     }
 
@@ -936,7 +946,7 @@ static void udp_on_proceed(h2o_generator_t *_self, h2o_req_t *req)
         h2o_socket_read_start(self->sock, udp_on_read);
     } else {
         self->read_closed = 1;
-        h2o_send(self->src_req, NULL, 0, H2O_SEND_STATE_FINAL);
+        h2o_send(self->src_req, NULL, 0, self->read_error ? H2O_SEND_STATE_ERROR : H2O_SEND_STATE_FINAL);
     }
 }
 

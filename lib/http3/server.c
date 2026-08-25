@@ -1857,8 +1857,14 @@ static void do_send(h2o_ostream_t *_ostr, h2o_req_t *_req, h2o_sendvec_t *bufs, 
     case H2O_SEND_STATE_IN_PROGRESS:
         break;
     case H2O_SEND_STATE_FINAL:
+        shutdown_by_generator(stream);
+        break;
     case H2O_SEND_STATE_ERROR:
-        /* TODO consider how to forward error, pending resolution of https://github.com/quicwg/base-drafts/issues/3300 */
+        if (stream->req.is_tunnel_req) {
+            shutdown_stream(stream, H2O_HTTP3_ERROR_INTERNAL, H2O_HTTP3_ERROR_INTERNAL, 1, 0);
+            h2o_quic_schedule_timer(&get_conn(stream)->h3.super);
+            return;
+        }
         shutdown_by_generator(stream);
         break;
     }

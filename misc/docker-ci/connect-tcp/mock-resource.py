@@ -78,6 +78,8 @@ def handle(conn):
             conn.shutdown(socket.SHUT_WR)
             save_record(session, read_to_fin(conn, initial))
         elif mode == "rst":
+            conn.sendall(b"before-reset")
+            time.sleep(0.05)
             conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
         elif mode == "stall":
             time.sleep(30)
