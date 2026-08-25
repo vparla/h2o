@@ -82,9 +82,22 @@ def handle(conn):
         elif mode == "stall":
             time.sleep(30)
         elif mode.startswith("large-stream:"):
-            send_large(conn, int(mode.split(":", 1)[1]))
-            conn.shutdown(socket.SHUT_WR)
+            length = int(mode.split(":", 1)[1])
+            send_error = []
+
+            def send_response():
+                try:
+                    send_large(conn, length)
+                except OSError as err:
+                    send_error.append(err)
+
+            sender = threading.Thread(target=send_response)
+            sender.start()
             save_record(session, read_to_fin(conn, initial))
+            sender.join()
+            if send_error:
+                raise send_error[0]
+            conn.shutdown(socket.SHUT_WR)
         elif mode.startswith("query:"):
             query_session = mode.split(":", 1)[1]
             with records_lock:

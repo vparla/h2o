@@ -192,7 +192,7 @@ def assert_large_bidirectional_streams():
 
         record = wait_for_resource_record(session)
         if record != upload_record:
-            fail(f"{protocol} corrupted the large upload")
+            fail(f"{protocol} corrupted the large upload: expected {upload_record}, got {record}")
 
     print("ok - resource byte counts and hashes match for both large uploads")
 
