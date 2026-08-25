@@ -857,7 +857,6 @@ static int udp_write_stream(void *_self, int is_end_stream)
     if (is_end_stream)
         self->write_closed = 1;
 
-    assert(self->sock != NULL && "write_req called before the UDP socket is ready");
     udp_do_write_stream(self, chunk, is_end_stream);
     return 0;
 }

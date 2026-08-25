@@ -220,6 +220,16 @@ void do_shutdown_write(h2o_socket_t *_sock)
         h2o_timer_link(sock->handle->loop, 0, &sock->shutdown_cb_timer);
 }
 
+void do_close_reset(h2o_socket_t *_sock)
+{
+    struct st_h2o_uv_socket_t *sock = (struct st_h2o_uv_socket_t *)_sock;
+    int fd;
+    struct linger linger = {.l_onoff = 1, .l_linger = 0};
+
+    if (uv_fileno(sock->handle, (uv_os_fd_t *)&fd) == 0)
+        setsockopt(fd, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger));
+}
+
 static void on_call_write_success(h2o_timer_t *timer)
 {
     struct st_h2o_uv_socket_t *sock = H2O_STRUCT_FROM_MEMBER(struct st_h2o_uv_socket_t, write_cb_timer, timer);

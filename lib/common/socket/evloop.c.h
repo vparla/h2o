@@ -622,6 +622,14 @@ void do_shutdown_write(h2o_socket_t *_sock)
     link_to_pending(sock);
 }
 
+void do_close_reset(h2o_socket_t *_sock)
+{
+    struct st_h2o_evloop_socket_t *sock = (struct st_h2o_evloop_socket_t *)_sock;
+    struct linger linger = {.l_onoff = 1, .l_linger = 0};
+
+    setsockopt(sock->fd, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger));
+}
+
 void h2o_socket_dont_read(h2o_socket_t *_sock, int dont_read)
 {
     struct st_h2o_evloop_socket_t *sock = (struct st_h2o_evloop_socket_t *)_sock;

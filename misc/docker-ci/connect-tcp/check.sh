@@ -24,8 +24,8 @@ if [ -z "$artifact_dir" ]; then
     artifact_dir=$(mktemp -d)
 fi
 mkdir -p "$artifact_dir"
-log=$artifact_dir/pr1-docker.log
-result=$artifact_dir/pr1-docker-result.json
+log=$artifact_dir/connect-tcp-docker.log
+result=$artifact_dir/connect-tcp-docker-result.json
 started=$(date +%s)
 
 cleanup()
@@ -137,7 +137,7 @@ resource=$(docker compose -p "$project" -f "$compose_file" ps --quiet mock-tcp-p
 [ "$(docker inspect --format '{{len .NetworkSettings.Networks}}' "$proxy")" -eq 2 ]
 [ "$(docker inspect --format '{{len .NetworkSettings.Networks}}' "$resource")" -eq 1 ]
 
-client_log=$artifact_dir/pr1-docker-client.log
+client_log=$artifact_dir/connect-tcp-docker-client.log
 if docker compose -p "$project" -f "$compose_file" exec --no-TTY client python3 /opt/connect-tcp/run-tests.py >"$client_log" 2>&1; then
     cat "$client_log" | tee -a "$log"
 else

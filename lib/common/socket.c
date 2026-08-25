@@ -160,6 +160,7 @@ static void do_dispose_socket(h2o_socket_t *sock);
 static void report_early_write_error(h2o_socket_t *sock);
 static void do_write(h2o_socket_t *sock, h2o_iovec_t *bufs, size_t bufcnt);
 static void do_shutdown_write(h2o_socket_t *sock);
+static void do_close_reset(h2o_socket_t *sock);
 static void do_read_start(h2o_socket_t *sock);
 static void do_read_stop(h2o_socket_t *sock);
 static int do_export(h2o_socket_t *_sock, h2o_socket_export_t *info);
@@ -641,11 +642,7 @@ void h2o_socket_close(h2o_socket_t *sock)
 
 void h2o_socket_close_reset(h2o_socket_t *sock)
 {
-    int fd = h2o_socket_get_fd(sock);
-    if (fd != -1) {
-        struct linger linger = {.l_onoff = 1, .l_linger = 0};
-        setsockopt(fd, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger));
-    }
+    do_close_reset(sock);
     h2o_socket_close(sock);
 }
 
