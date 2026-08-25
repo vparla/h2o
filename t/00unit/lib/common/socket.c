@@ -314,20 +314,26 @@ static void socket_lifecycle_destroy_loop(h2o_loop_t *loop)
 static void socket_lifecycle_create_tcp_pair(int *h2o_fd, int *peer_fd)
 {
     int listener = socket(AF_INET, SOCK_STREAM, 0);
+    int ret;
     assert(listener != -1);
     struct sockaddr_in address = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
-    assert(bind(listener, (struct sockaddr *)&address, sizeof(address)) == 0);
-    assert(listen(listener, 1) == 0);
+    ret = bind(listener, (struct sockaddr *)&address, sizeof(address));
+    assert(ret == 0);
+    ret = listen(listener, 1);
+    assert(ret == 0);
     socklen_t address_length = sizeof(address);
-    assert(getsockname(listener, (struct sockaddr *)&address, &address_length) == 0);
+    ret = getsockname(listener, (struct sockaddr *)&address, &address_length);
+    assert(ret == 0);
     *h2o_fd = socket(AF_INET, SOCK_STREAM, 0);
     assert(*h2o_fd != -1);
-    assert(connect(*h2o_fd, (struct sockaddr *)&address, sizeof(address)) == 0);
+    ret = connect(*h2o_fd, (struct sockaddr *)&address, sizeof(address));
+    assert(ret == 0);
     *peer_fd = accept(listener, NULL, NULL);
     assert(*peer_fd != -1);
     close(listener);
     struct timeval timeout = {.tv_sec = 1};
-    assert(setsockopt(*peer_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0);
+    ret = setsockopt(*peer_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    assert(ret == 0);
 }
 
 static h2o_socket_t *socket_lifecycle_import(h2o_loop_t *loop, int fd)
@@ -380,7 +386,14 @@ static void test_shutdown_write_and_reset(void)
     ok(ctx.data_size == 8);
     ok(memcmp(ctx.data, "response", 8) == 0);
 
-    h2o_socket_close(sock);
+    h2o_socket_read_stop(sock);
+    h2o_socket_export_t export_info = {};
+    int export_result = h2o_socket_export(sock, &export_info);
+    ok(export_result == -1);
+    if (export_result == 0)
+        h2o_socket_dispose_export(&export_info);
+    else
+        h2o_socket_close(sock);
     close(peer_fd);
     socket_lifecycle_run_loop(loop);
 

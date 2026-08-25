@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1
+# syntax=docker/dockerfile:1@sha256:ecfaec9ed6d810b56388c508f4121597bfbba70d41a6dfeee4d8cad5f295fc32
 
 ARG H2O_CI_IMAGE=h2oserver/h2o-ci:ubuntu2404@sha256:13003c769b08aebdaf37d88c6d57a979cd9e8cad22f0655e094de1471d8d5515
 

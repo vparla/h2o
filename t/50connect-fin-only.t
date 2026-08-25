@@ -21,7 +21,7 @@ hosts:
       "/":
         proxy.connect:
           - "+127.0.0.1:*"
-        proxy.timeout.io: 30000
+        proxy.timeout.io: 3000
 EOT
 
 for my $proto (
@@ -71,6 +71,35 @@ for my $proto (
     };
 }
 
+subtest "resource FIN retains the upload direction only until idle timeout" => sub {
+    my ($origin_pid, $origin_port, $result_file) = spawn_half_closing_origin();
+    my $client = IO::Socket::INET->new(
+        PeerAddr => "127.0.0.1",
+        PeerPort => $server->{port},
+        Proto    => "tcp",
+    ) or die "failed to connect to h2o:$!";
+    $client->autoflush(1);
+    print $client "CONNECT 127.0.0.1:$origin_port HTTP/1.1\r\nHost: 127.0.0.1:$origin_port\r\n\r\n";
+
+    like read_until_blocked($client), qr{^HTTP/1\.1 200.*\r\n\r\nresponse$}s,
+        "received the response before the upload direction closed";
+
+    my $start = time;
+    for (my $i = 0; $i != 24 && !-e $result_file; ++$i) {
+        sleep 0.25;
+    }
+    ok -e $result_file, "idle timeout closed the upload direction";
+    cmp_ok time - $start, "<", 5, "upload direction used the configured idle timeout";
+
+    close $client;
+    if (-e $result_file) {
+        waitpid $origin_pid, 0;
+    } else {
+        kill 'KILL', $origin_pid;
+        waitpid $origin_pid, 0;
+    }
+};
+
 done_testing;
 
 sub spawn_origin {
@@ -101,6 +130,39 @@ sub spawn_origin {
         close $fh;
         local $SIG{PIPE} = 'IGNORE';
         syswrite $sock, "response";
+        close $sock;
+        exit 0;
+    }
+    undef $listener;
+    return ($pid, $origin_port, $result_file);
+}
+
+sub spawn_half_closing_origin {
+    my $listener = IO::Socket::INET->new(
+        Listen    => 1,
+        LocalAddr => "127.0.0.1:0",
+        Proto     => "tcp",
+    ) or die "failed to open listener:$!";
+    my $origin_port = $listener->sockport;
+    my $result_file = "$tempdir/origin-half-close-$origin_port.txt";
+    my $pid = fork;
+    die "fork failed:$!"
+        unless defined $pid;
+    if ($pid == 0) {
+        my $sock = $listener->accept
+            or die "accept failed:$!";
+        syswrite $sock, "response";
+        shutdown $sock, 1;
+        while (1) {
+            my $r = sysread $sock, my $buf, 8192;
+            die "read failed:$!"
+                unless defined $r;
+            last if $r == 0;
+        }
+        open my $fh, ">", $result_file
+            or die "failed to open result file:$!";
+        print $fh "closed";
+        close $fh;
         close $sock;
         exit 0;
     }

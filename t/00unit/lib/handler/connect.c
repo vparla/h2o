@@ -361,6 +361,14 @@ static void test_udp_datagram_payload(void)
     ok(payload.len == 0);
 }
 
+static void test_udp_ingress_buffer_is_lazy(void)
+{
+    struct st_connect_generator_t self = {};
+
+    ok(self.udp.ingress.buf == NULL);
+    ok(sizeof(self.udp.ingress) == sizeof(self.udp.ingress.buf));
+}
+
 static void add_ipv4_dest_addr(struct st_connect_generator_t *self, uint32_t ip, uint16_t port)
 {
     struct st_server_address_t *addr = &self->server_addresses.list[self->server_addresses.size];
@@ -500,4 +508,5 @@ void test_lib__handler__connect_c()
     subtest("acl_legacy_format", test_acl_legacy_format);
     subtest("udp_capsule_decoder", test_udp_capsule_decoder);
     subtest("udp_datagram_payload", test_udp_datagram_payload);
+    subtest("udp_ingress_buffer_is_lazy", test_udp_ingress_buffer_is_lazy);
 }

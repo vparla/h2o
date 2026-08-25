@@ -65,15 +65,18 @@ def assert_client_isolated():
     print("ok - client cannot resolve or directly reach the private resource")
 
 
-def run_connect(protocol, session, body, command="reply-after-fin", timeout=20):
+def connect_options(protocol):
     if protocol == "h1":
-        options = ["-k", "-x", f"http://{PROXY_HOST}:8080"]
-    elif protocol == "h2":
-        options = ["-k", "-2", "100", "-x", f"https://{PROXY_HOST}:8443"]
-    elif protocol == "h3":
-        options = ["-k", "-3", "100", "-x", f"https://{PROXY_HOST}:8443"]
-    else:
-        raise ValueError(protocol)
+        return ["-k", "-x", f"http://{PROXY_HOST}:8080"]
+    if protocol == "h2":
+        return ["-k", "-2", "100", "-x", f"https://{PROXY_HOST}:8443"]
+    if protocol == "h3":
+        return ["-k", "-3", "100", "-x", f"https://{PROXY_HOST}:8443"]
+    raise ValueError(protocol)
+
+
+def run_connect(protocol, session, body, command="reply-after-fin", timeout=20):
+    options = connect_options(protocol)
 
     request = f"MODE {command} {session}\n".encode() + body
     argv = ["/opt/connect-tcp/h2o-httpclient", *options, "-m", "CONNECT", f"{RESOURCE_HOST}:{RESOURCE_PORT}"]
@@ -101,6 +104,35 @@ def assert_resource_records():
         if record != {"bytes": 5, "sha256": expected_hash}:
             fail(f"resource recorded unexpected data for {session}")
     print("ok - proxy reached the resource and all session byte counts and hashes match")
+
+
+def assert_resource_half_close_and_reset():
+    upload = b"after-server-fin"
+    expected_record = {"bytes": len(upload), "sha256": hashlib.sha256(upload).hexdigest()}
+
+    for protocol in ("h1", "h2", "h3"):
+        session = f"server-half-close-{protocol}"
+        completed = run_connect(protocol, session, upload, command="server-half-close")
+        if completed.stdout != b"server-half-close":
+            fail(f"{protocol} lost the resource half-close response", completed)
+        record = wait_for_resource_record(session)
+        if record != expected_record:
+            fail(f"resource recorded unexpected data after {protocol} half-close")
+        print(f"ok - {protocol} preserves the upload direction after resource FIN")
+
+    for protocol in ("h1", "h2", "h3"):
+        request = f"MODE rst reset-{protocol}\n".encode()
+        argv = [
+            "/opt/connect-tcp/h2o-httpclient",
+            *connect_options(protocol),
+            "-m",
+            "CONNECT",
+            f"{RESOURCE_HOST}:{RESOURCE_PORT}",
+        ]
+        completed = subprocess.run(argv, input=request, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+        if completed.returncode == 0:
+            fail(f"{protocol} treated a resource reset as a clean FIN", completed)
+        print(f"ok - {protocol} propagates a resource reset as failure")
 
 
 def wait_for_resource_record(session, timeout=5):
@@ -201,9 +233,10 @@ def main():
     assert_client_isolated()
     assert_reply_after_fin()
     assert_resource_records()
+    assert_resource_half_close_and_reset()
     assert_large_bidirectional_streams()
     assert_udp_payloads()
-    print("1..11")
+    print("1..17")
 
 
 if __name__ == "__main__":

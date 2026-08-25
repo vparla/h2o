@@ -123,7 +123,7 @@ struct st_connect_generator_t {
                 h2o_timer_t delayed;
             } egress;
             struct {
-                char buf[UDP_CHUNK_OVERHEAD + UDP_DATAGRAM_CAPSULE_MAX_SIZE];
+                char *buf;
             } ingress;
             /**
              * if using draft-03 style encoding rather than RFC 9298
@@ -656,11 +656,19 @@ static void tcp_on_read(h2o_socket_t *_sock, const char *err)
         h2o_iovec_t vec = h2o_iovec_init(self->sock->input->bytes, self->sock->input->size);
         H2O_PROBE_REQUEST(CONNECT_TCP_READ, self->src_req, vec.len);
         h2o_send(self->src_req, &vec, 1, H2O_SEND_STATE_IN_PROGRESS);
-    } else {
+    } else if (err == h2o_socket_error_closed) {
         H2O_PROBE_REQUEST(CONNECT_TCP_READ_ERROR, self->src_req, err);
+        if (self->write_closed) {
+            close_readwrite(self);
+            return;
+        }
         /* unidirectional close is signalled using H2O_SEND_STATE_FINAL, but the write side remains open */
         self->read_closed = 1;
+        reset_io_timeout(self);
         h2o_send(self->src_req, NULL, 0, H2O_SEND_STATE_FINAL);
+    } else {
+        H2O_PROBE_REQUEST(CONNECT_TCP_READ_ERROR, self->src_req, err);
+        close_readwrite(self);
     }
 }
 
@@ -874,13 +882,16 @@ static void udp_write_datagrams(h2o_req_t *_req, h2o_iovec_t *datagrams, size_t 
 static void udp_on_read(h2o_socket_t *_sock, const char *err)
 {
     struct st_connect_generator_t *self = _sock->data;
-    h2o_iovec_t payload =
-        h2o_iovec_init(self->udp.ingress.buf + UDP_CHUNK_OVERHEAD, sizeof(self->udp.ingress.buf) - UDP_CHUNK_OVERHEAD);
 
     if (err != NULL) {
         close_readwrite(self);
         return;
     }
+
+    if (self->udp.ingress.buf == NULL)
+        self->udp.ingress.buf =
+            h2o_mem_alloc_pool(&self->src_req->pool, char, UDP_CHUNK_OVERHEAD + UDP_DATAGRAM_CAPSULE_MAX_SIZE);
+    h2o_iovec_t payload = h2o_iovec_init(self->udp.ingress.buf + UDP_CHUNK_OVERHEAD, UDP_DATAGRAM_CAPSULE_MAX_SIZE);
 
     { /* read UDP packet, or return */
         ssize_t rret;

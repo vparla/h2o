@@ -586,9 +586,19 @@ void h2o_socket_dispose_export(h2o_socket_export_t *info)
     info->fd = -1;
 }
 
+enum shutdown_write_state {
+    SHUTDOWN_WRITE_STATE_OPEN,
+    SHUTDOWN_WRITE_STATE_PENDING,
+    SHUTDOWN_WRITE_STATE_INFLIGHT,
+    SHUTDOWN_WRITE_STATE_COMPLETE
+};
+
 int h2o_socket_export(h2o_socket_t *sock, h2o_socket_export_t *info)
 {
     static h2o_buffer_prototype_t nonpooling_prototype;
+
+    if (sock->_shutdown_write.state != SHUTDOWN_WRITE_STATE_OPEN)
+        return -1;
 
     assert(sock->_zerocopy == NULL);
     assert(!h2o_socket_is_writing(sock));
@@ -645,13 +655,6 @@ void h2o_socket_close_reset(h2o_socket_t *sock)
     do_close_reset(sock);
     h2o_socket_close(sock);
 }
-
-enum shutdown_write_state {
-    SHUTDOWN_WRITE_STATE_OPEN,
-    SHUTDOWN_WRITE_STATE_PENDING,
-    SHUTDOWN_WRITE_STATE_INFLIGHT,
-    SHUTDOWN_WRITE_STATE_COMPLETE
-};
 
 static void start_shutdown_write(h2o_socket_t *sock)
 {

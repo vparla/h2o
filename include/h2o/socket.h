@@ -299,7 +299,7 @@ extern const char h2o_socket_error_write_progress[];
  */
 h2o_loop_t *h2o_socket_get_loop(h2o_socket_t *sock);
 /**
- * detaches a socket from loop.
+ * detaches a socket from loop. Returns -1 after write-half shutdown has been requested.
  */
 int h2o_socket_export(h2o_socket_t *sock, h2o_socket_export_t *info);
 /**

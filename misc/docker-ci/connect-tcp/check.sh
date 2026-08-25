@@ -27,6 +27,19 @@ mkdir -p "$artifact_dir"
 log=$artifact_dir/connect-tcp-docker.log
 result=$artifact_dir/connect-tcp-docker-result.json
 started=$(date +%s)
+lock_path=${CONNECT_TCP_LOCK_PATH:-${TMPDIR:-/tmp}/h2o-connect-tcp-fixed-subnets.lock}
+
+case "$lock_path" in
+    /*) ;;
+    *) echo "CONNECT_TCP_LOCK_PATH must be an absolute path: $lock_path" >&2; exit 2 ;;
+esac
+if ! command -v flock >/dev/null 2>&1; then
+    echo "CONNECT-TCP Docker gate requires flock to serialize its fixed subnets" >&2
+    exit 2
+fi
+mkdir -p "$(dirname "$lock_path")"
+exec 9>"$lock_path"
+flock -x 9
 
 cleanup()
 {
@@ -97,6 +110,17 @@ esac
 case "$project" in
     *[!a-z0-9_-]*) echo "invalid Compose project name: $project" >&2; exit 2 ;;
 esac
+
+if ! git -C "$root" rev-parse --verify HEAD >/dev/null 2>&1; then
+    echo "CONNECT-TCP Docker gate requires a Git checkout" >&2
+    exit 2
+fi
+dirty=$(git -C "$root" status --porcelain --untracked-files=all --ignore-submodules=none)
+if [ -n "$dirty" ]; then
+    echo "CONNECT-TCP Docker gate requires a clean working tree" >&2
+    printf '%s\n' "$dirty" >&2
+    exit 2
+fi
 
 : >"$log"
 docker compose -p "$project" -f "$compose_file" down --volumes --remove-orphans >>"$log" 2>&1 || true
