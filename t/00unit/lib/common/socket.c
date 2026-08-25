@@ -345,12 +345,36 @@ static h2o_socket_t *socket_lifecycle_import(h2o_loop_t *loop, int fd)
     return sock;
 }
 
+static int socket_lifecycle_export_and_dispose(h2o_socket_t *sock)
+{
+    h2o_socket_export_t info = {.fd = -1};
+    int ret = h2o_socket_export(sock, &info);
+    if (ret == 0)
+        h2o_socket_dispose_export(&info);
+    else
+        h2o_socket_close(sock);
+    return ret;
+}
+
 static void test_shutdown_write_and_reset(void)
 {
     ok(h2o_socket_shutdown_write(NULL, socket_lifecycle_on_shutdown) == -1);
 
     h2o_loop_t *loop = socket_lifecycle_create_loop();
     int fd, peer_fd;
+
+    /* A queued write leaves shutdown pending; export must reject before its write assertion. */
+    socket_lifecycle_create_tcp_pair(&fd, &peer_fd);
+    h2o_socket_t *pending_sock = socket_lifecycle_import(loop, fd);
+    struct socket_lifecycle_test_ctx pending_ctx = {};
+    pending_sock->data = &pending_ctx;
+    h2o_iovec_t pending_payload = h2o_iovec_init(H2O_STRLIT("queued"));
+    ok(h2o_socket_write(pending_sock, &pending_payload, 1, socket_lifecycle_on_write) == 0);
+    ok(h2o_socket_shutdown_write(pending_sock, socket_lifecycle_on_shutdown) == 0);
+    ok(socket_lifecycle_export_and_dispose(pending_sock) == -1);
+    close(peer_fd);
+    socket_lifecycle_run_loop(loop);
+
     socket_lifecycle_create_tcp_pair(&fd, &peer_fd);
     h2o_socket_t *sock = socket_lifecycle_import(loop, fd);
     struct socket_lifecycle_test_ctx ctx = {};
@@ -387,13 +411,17 @@ static void test_shutdown_write_and_reset(void)
     ok(memcmp(ctx.data, "response", 8) == 0);
 
     h2o_socket_read_stop(sock);
-    h2o_socket_export_t export_info = {};
-    int export_result = h2o_socket_export(sock, &export_info);
-    ok(export_result == -1);
-    if (export_result == 0)
-        h2o_socket_dispose_export(&export_info);
-    else
-        h2o_socket_close(sock);
+    ok(socket_lifecycle_export_and_dispose(sock) == -1);
+    close(peer_fd);
+    socket_lifecycle_run_loop(loop);
+
+    /* With no queued write, shutdown is in flight until the asynchronous callback runs. */
+    socket_lifecycle_create_tcp_pair(&fd, &peer_fd);
+    h2o_socket_t *inflight_sock = socket_lifecycle_import(loop, fd);
+    struct socket_lifecycle_test_ctx inflight_ctx = {};
+    inflight_sock->data = &inflight_ctx;
+    ok(h2o_socket_shutdown_write(inflight_sock, socket_lifecycle_on_shutdown) == 0);
+    ok(socket_lifecycle_export_and_dispose(inflight_sock) == -1);
     close(peer_fd);
     socket_lifecycle_run_loop(loop);
 

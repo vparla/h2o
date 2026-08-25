@@ -117,8 +117,8 @@ def assert_resource_half_close_and_reset():
             fail(f"{protocol} lost the resource half-close response", completed)
         record = wait_for_resource_record(session)
         if record != expected_record:
-            fail(f"resource recorded unexpected data after {protocol} half-close")
-        print(f"ok - {protocol} preserves the upload direction after resource FIN")
+            fail(f"resource record did not match {protocol} server-half-close input")
+        print(f"ok - {protocol} delivered the response and matched the target record")
 
     for protocol in ("h1", "h2", "h3"):
         request = f"MODE rst reset-{protocol}\n".encode()
