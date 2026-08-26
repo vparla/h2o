@@ -36,6 +36,10 @@ The suite exercises these distinct paths:
   case also exercises a datagram far larger than a typical path MTU.
 - CONNECT-UDP over HTTP/3 QUIC DATAGRAM using a 1,200-byte datagram within the
   negotiated QUIC DATAGRAM limit.
+- CONNECT-UDP over reliable HTTP/3 stream Capsules using a 60,000-byte UDP
+  datagram after disabling QUIC DATAGRAM negotiation. This is intentionally a
+  stream-Capsule test: QUIC DATAGRAM frames are unreliable, cannot be
+  fragmented, and are limited by the path maximum datagram size.
 - Network isolation for both resource protocols. The client must fail to
   resolve and directly reach the private resource, while the proxy must
   resolve it and reach both the TCP and UDP listeners.

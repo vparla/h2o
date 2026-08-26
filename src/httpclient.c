@@ -718,6 +718,8 @@ static void usage(const char *progname)
             "               specifies the timeout for I/O operations (default: 5000ms)\n"
             " --http3-key-exchange <name>\n"
             "               overrides the TLS/1.3 key exchanges to be used\n"
+            " --no-http3-datagram\n"
+            "               disables QUIC DATAGRAM negotiation, using stream Capsules\n"
             " --http3-qpack-encoder-table-capacity <bytes>\n"
             "               sets the QPACK encoder dynamic table capacity for outgoing requests\n"
             "               (default: 4096; set to 0 to disable dynamic-table use)\n"
@@ -819,6 +821,7 @@ int main(int argc, char **argv)
         OPT_IO_TIMEOUT,
         OPT_HTTP3_MAX_FRAME_PAYLOAD_SIZE,
         OPT_HTTP3_KEY_EXCHANGE,
+        OPT_HTTP3_NO_DATAGRAM,
         OPT_HTTP3_NO_ECN,
         OPT_HTTP3_QPACK_ENCODER_TABLE_CAPACITY,
         OPT_UPGRADE,
@@ -832,6 +835,7 @@ int main(int argc, char **argv)
         {"io-timeout", required_argument, NULL, OPT_IO_TIMEOUT},
         {"http3-max-frame-payload-size", required_argument, NULL, OPT_HTTP3_MAX_FRAME_PAYLOAD_SIZE},
         {"http3-key-exchange", required_argument, NULL, OPT_HTTP3_KEY_EXCHANGE},
+        {"no-http3-datagram", no_argument, NULL, OPT_HTTP3_NO_DATAGRAM},
         {"no-http3-ecn", no_argument, NULL, OPT_HTTP3_NO_ECN},
         {"http3-qpack-encoder-table-capacity", required_argument, NULL, OPT_HTTP3_QPACK_ENCODER_TABLE_CAPACITY},
         {"upgrade", required_argument, NULL, OPT_UPGRADE},
@@ -1030,6 +1034,9 @@ int main(int argc, char **argv)
                 ;
             *slot = *named;
         } break;
+        case OPT_HTTP3_NO_DATAGRAM:
+            h3ctx.quic.transport_params.max_datagram_frame_size = 0;
+            break;
         case OPT_HTTP3_NO_ECN:
             h3ctx.quic.enable_ratio.ecn = 0;
             break;

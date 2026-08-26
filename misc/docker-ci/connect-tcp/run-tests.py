@@ -210,6 +210,8 @@ def run_connect_udp(protocol, payload):
         options = ["-2", "100"]
     elif protocol == "h3":
         options = ["-3", "100"]
+    elif protocol == "h3-capsule":
+        options = ["--no-http3-datagram", "-3", "100"]
     else:
         raise ValueError(protocol)
 
@@ -254,7 +256,9 @@ def assert_udp_payloads():
     run_connect_udp("h2", bytes(range(256)) * 234 + bytes(range(96)))
     print("ok - h2 stream Capsules proxy a 60000-byte UDP datagram")
     run_connect_udp("h3", b"q" * 1200)
-    print("ok - h3 QUIC proxies a 1200-byte UDP datagram within the negotiated limit")
+    print("ok - h3 QUIC DATAGRAM proxies a 1200-byte UDP datagram within the negotiated limit")
+    run_connect_udp("h3-capsule", bytes(range(256)) * 234 + bytes(range(96)))
+    print("ok - h3 stream Capsules reliably proxy a 60000-byte UDP datagram")
 
 
 def assert_large_bidirectional_streams():
@@ -291,7 +295,7 @@ def main():
     assert_resource_half_close_and_reset()
     assert_large_bidirectional_streams()
     assert_udp_payloads()
-    print("1..17")
+    print("1..18")
 
 
 if __name__ == "__main__":
