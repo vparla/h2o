@@ -126,6 +126,22 @@ void link_to_pending(struct st_h2o_evloop_socket_t *sock)
     }
 }
 
+static void unlink_from_pending(struct st_h2o_evloop_socket_t *sock)
+{
+    if (sock->_next_pending == sock)
+        return;
+
+    struct st_h2o_evloop_socket_t **slot = (sock->_flags & H2O_SOCKET_FLAG_IS_ACCEPTED_CONNECTION) != 0
+                                                   ? &sock->loop->_pending_as_server
+                                                   : &sock->loop->_pending_as_client;
+    while (*slot != sock) {
+        assert(*slot != NULL);
+        slot = &(*slot)->_next_pending;
+    }
+    *slot = sock->_next_pending;
+    sock->_next_pending = sock;
+}
+
 void link_to_statechanged(struct st_h2o_evloop_socket_t *sock)
 {
     if (sock->_next_statechanged == sock) {
@@ -383,6 +399,7 @@ void do_dispose_socket(h2o_socket_t *_sock)
 {
     struct st_h2o_evloop_socket_t *sock = (struct st_h2o_evloop_socket_t *)_sock;
 
+    unlink_from_pending(sock);
     dispose_write_buf(&sock->super);
 
     sock->_flags = H2O_SOCKET_FLAG_IS_DISPOSED | (sock->_flags & H2O_SOCKET_FLAG__EPOLL_IS_REGISTERED);
@@ -608,6 +625,26 @@ void do_read_stop(h2o_socket_t *_sock)
 
     sock->_flags &= ~H2O_SOCKET_FLAG_IS_READ_READY;
     link_to_statechanged(sock);
+}
+
+void do_shutdown_write(h2o_socket_t *_sock)
+{
+    struct st_h2o_evloop_socket_t *sock = (struct st_h2o_evloop_socket_t *)_sock;
+    int ret;
+
+    while ((ret = shutdown(sock->fd, SHUT_WR)) == -1 && errno == EINTR)
+        ;
+    sock->super._shutdown_write.error = ret == 0 ? NULL : h2o_socket_error_io;
+    sock->_flags |= H2O_SOCKET_FLAG_IS_SHUTDOWN_WRITE_NOTIFY;
+    link_to_pending(sock);
+}
+
+void do_close_reset(h2o_socket_t *_sock)
+{
+    struct st_h2o_evloop_socket_t *sock = (struct st_h2o_evloop_socket_t *)_sock;
+    struct linger linger = {.l_onoff = 1, .l_linger = 0};
+
+    setsockopt(sock->fd, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger));
 }
 
 void h2o_socket_dont_read(h2o_socket_t *_sock, int dont_read)
@@ -867,6 +904,16 @@ static void run_socket(struct st_h2o_evloop_socket_t *sock)
             sock->_flags &= ~(H2O_SOCKET_FLAG_IS_CONNECTING | H2O_SOCKET_FLAG_IS_CONNECTING_CONNECTED);
         }
         on_write_complete(&sock->super, err);
+    }
+
+    if ((sock->_flags & H2O_SOCKET_FLAG_IS_DISPOSED) != 0)
+        return;
+
+    if ((sock->_flags & H2O_SOCKET_FLAG_IS_SHUTDOWN_WRITE_NOTIFY) != 0) {
+        sock->_flags &= ~H2O_SOCKET_FLAG_IS_SHUTDOWN_WRITE_NOTIFY;
+        const char *err = sock->super._shutdown_write.error;
+        sock->super._shutdown_write.error = NULL;
+        on_shutdown_write_complete(&sock->super, err);
     }
 }
 

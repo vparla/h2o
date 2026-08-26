@@ -209,6 +209,11 @@ struct st_h2o_socket_t {
         h2o_socket_cb write;
         unsigned write_flags;
     } _cb;
+    struct {
+        h2o_socket_cb cb;
+        const char *error;
+        uint8_t state;
+    } _shutdown_write;
     struct st_h2o_socket_addr_t *_peername;
     struct st_h2o_socket_addr_t *_sockname;
     struct {
@@ -294,7 +299,7 @@ extern const char h2o_socket_error_write_progress[];
  */
 h2o_loop_t *h2o_socket_get_loop(h2o_socket_t *sock);
 /**
- * detaches a socket from loop.
+ * detaches a socket from loop. Returns -1 after write-half shutdown has been requested.
  */
 int h2o_socket_export(h2o_socket_t *sock, h2o_socket_export_t *info);
 /**
@@ -309,6 +314,16 @@ void h2o_socket_dispose_export(h2o_socket_export_t *info);
  * closes the socket
  */
 void h2o_socket_close(h2o_socket_t *sock);
+/**
+ * Abruptly closes a socket using reset semantics when supported by the underlying transport. No completion callback is invoked.
+ */
+void h2o_socket_close_reset(h2o_socket_t *sock);
+/**
+ * Requests write-half shutdown after the current write completes, without stopping reads. The callback is invoked asynchronously
+ * after the transport has processed the request. Returns zero when accepted, or -1 for a duplicate request, TLS socket, non-stream
+ * socket, invalid socket, or NULL callback. After acceptance, h2o_socket_write and h2o_socket_sendvec return -1.
+ */
+int h2o_socket_shutdown_write(h2o_socket_t *sock, h2o_socket_cb cb);
 /**
  * Schedules a callback that would be invoked when the socket becomes immediately writable
  */
@@ -340,8 +355,9 @@ size_t h2o_socket_do_prepare_for_latency_optimized_write(h2o_socket_t *sock,
  * @param bufs an array of buffers
  * @param bufcnt length of the buffer array
  * @param cb callback to be called when write is complete
+ * @return zero when accepted, or -1 after write-half shutdown has been requested
  */
-void h2o_socket_write(h2o_socket_t *sock, h2o_iovec_t *bufs, size_t bufcnt, h2o_socket_cb cb);
+int h2o_socket_write(h2o_socket_t *sock, h2o_iovec_t *bufs, size_t bufcnt, h2o_socket_cb cb);
 /**
  *
  */
@@ -352,8 +368,9 @@ void h2o_socket_write(h2o_socket_t *sock, h2o_iovec_t *bufs, size_t bufcnt, h2o_
  * @param bufcnt length of the sendvec array
  * @param flags optional H2O_SOCKET_SENDVEC_FLAG_* flags
  * @param cb callback to be called when write is complete
+ * @return zero when accepted, or -1 after write-half shutdown has been requested
  */
-void h2o_socket_sendvec(h2o_socket_t *sock, h2o_sendvec_t *bufs, size_t bufcnt, unsigned flags, h2o_socket_cb cb);
+int h2o_socket_sendvec(h2o_socket_t *sock, h2o_sendvec_t *bufs, size_t bufcnt, unsigned flags, h2o_socket_cb cb);
 /**
  * starts polling on the socket (for read) and calls given callback when data arrives
  * @param sock the socket

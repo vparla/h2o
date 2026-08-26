@@ -40,6 +40,7 @@ struct st_h2o_http1_finalostream_t {
     h2o_ostream_t super;
     enum enum_h2o_http1_ostream_state state;
     char *chunked_buf; /* buffer used for chunked-encoding (NULL unless chunked encoding is used) */
+    unsigned reset_on_close : 1;
     struct {
         /**
          * if `h2o_socket_write` is currently writing an informational response
@@ -69,6 +70,7 @@ struct st_h2o_http1_conn_t {
     uint64_t _req_index;
     size_t _prevreqlen;
     size_t _unconsumed_request_size;
+    unsigned _req_read_closed : 1;
     struct st_h2o_http1_req_entity_reader *_req_entity_reader;
     struct st_h2o_http1_finalostream_t _ostr_final;
     struct {
@@ -118,6 +120,7 @@ static void init_request(struct st_h2o_http1_conn_t *conn)
     }
     assert(conn->req_body == NULL);
     h2o_init_request(&conn->req, &conn->super, NULL);
+    conn->_req_read_closed = 0;
 
     ++conn->_req_index;
     conn->req._ostr_top = &conn->_ostr_final.super;
@@ -580,7 +583,12 @@ static void proceed_request(h2o_req_t *req, const char *errstr)
     assert(conn->req.entity.len == conn->req_body->size);
     h2o_buffer_consume(&conn->req_body, conn->req_body->size);
 
-    resume_request_read(conn);
+    if (conn->_req_read_closed) {
+        assert(conn->req.is_tunnel_req);
+        handle_one_body_fragment(conn, 0, 0, 1);
+    } else {
+        resume_request_read(conn);
+    }
 }
 
 static int write_req_non_streaming(void *_req, int is_end_stream)
@@ -783,6 +791,16 @@ void reqread_on_read(h2o_socket_t *sock, const char *err)
     struct st_h2o_http1_conn_t *conn = sock->data;
 
     if (err != NULL) {
+        if (err == h2o_socket_error_closed && conn->req.is_tunnel_req && conn->_req_entity_reader != NULL) {
+            conn->_req_read_closed = 1;
+            clear_timeouts(conn);
+            h2o_socket_read_stop(conn->sock);
+            if (conn->sock->input->size != 0)
+                conn->_req_entity_reader->handle_incoming_entity(conn);
+            else
+                handle_one_body_fragment(conn, 0, 0, 1);
+            return;
+        }
         close_connection(conn, 1);
         return;
     }
@@ -904,6 +922,10 @@ static void on_send_complete(h2o_socket_t *sock, const char *err)
          * connection is not going to handle any more requests. Therefore, we can close the connection immediately, regardless of if
          * the connection had been turned into a tunnel. */
         assert(!conn->req.http1_is_persistent);
+        if (conn->_ostr_final.reset_on_close) {
+            h2o_socket_close_reset(conn->sock);
+            conn->sock = NULL;
+        }
         cleanup_connection(conn);
     } else if (conn->req.proceed_req == NULL) {
         /* Upstream has sent an early response. Continue forwarding the request body. */
@@ -1060,6 +1082,8 @@ void finalostream_send(h2o_ostream_t *_self, h2o_req_t *_req, h2o_sendvec_t *inb
     if (send_state == H2O_SEND_STATE_ERROR) {
         conn->req.http1_is_persistent = 0;
         conn->req.send_server_timing = 0;
+        if (conn->req.is_tunnel_req)
+            conn->_ostr_final.reset_on_close = 1;
         if (conn->req.upstream_refused) {
             /* to let the client retry, immediately close the connection without sending any data */
             on_send_complete(conn->sock, NULL);

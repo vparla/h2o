@@ -236,6 +236,208 @@ static void test_zerocopy_buffers_random(void)
 #undef RAND
 }
 
+struct socket_lifecycle_test_ctx {
+    size_t write_count;
+    size_t shutdown_count;
+    size_t rejected_write_count;
+    size_t read_count;
+    const char *write_error;
+    const char *shutdown_error;
+    uint8_t data[32];
+    size_t data_size;
+};
+
+static void socket_lifecycle_on_write(h2o_socket_t *sock, const char *err)
+{
+    struct socket_lifecycle_test_ctx *ctx = sock->data;
+    ++ctx->write_count;
+    ctx->write_error = err;
+}
+
+static void socket_lifecycle_on_shutdown(h2o_socket_t *sock, const char *err)
+{
+    struct socket_lifecycle_test_ctx *ctx = sock->data;
+    ++ctx->shutdown_count;
+    ctx->shutdown_error = err;
+}
+
+static void socket_lifecycle_on_rejected_write(h2o_socket_t *sock, const char *err)
+{
+    struct socket_lifecycle_test_ctx *ctx = sock->data;
+    ++ctx->rejected_write_count;
+}
+
+static void socket_lifecycle_on_read(h2o_socket_t *sock, const char *err)
+{
+    struct socket_lifecycle_test_ctx *ctx = sock->data;
+    ++ctx->read_count;
+    if (err == NULL && sock->input->size != 0) {
+        assert(sock->input->size <= sizeof(ctx->data));
+        memcpy(ctx->data, sock->input->bytes, sock->input->size);
+        ctx->data_size = sock->input->size;
+        h2o_socket_read_stop(sock);
+    }
+}
+
+static h2o_loop_t *socket_lifecycle_create_loop(void)
+{
+#if H2O_USE_LIBUV
+    h2o_loop_t *loop = h2o_mem_alloc(sizeof(*loop));
+    ok(uv_loop_init(loop) == 0);
+    return loop;
+#else
+    return h2o_evloop_create();
+#endif
+}
+
+static void socket_lifecycle_run_loop(h2o_loop_t *loop)
+{
+#if H2O_USE_LIBUV
+    uv_run(loop, UV_RUN_ONCE);
+#else
+    h2o_evloop_run(loop, 10);
+#endif
+}
+
+static void socket_lifecycle_destroy_loop(h2o_loop_t *loop)
+{
+#if H2O_USE_LIBUV
+    while (uv_run(loop, UV_RUN_NOWAIT) != 0)
+        ;
+    ok(uv_loop_close(loop) == 0);
+    free(loop);
+#else
+    h2o_evloop_destroy(loop);
+#endif
+}
+
+static void socket_lifecycle_create_tcp_pair(int *h2o_fd, int *peer_fd)
+{
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    int ret;
+    assert(listener != -1);
+    struct sockaddr_in address = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    ret = bind(listener, (struct sockaddr *)&address, sizeof(address));
+    assert(ret == 0);
+    ret = listen(listener, 1);
+    assert(ret == 0);
+    socklen_t address_length = sizeof(address);
+    ret = getsockname(listener, (struct sockaddr *)&address, &address_length);
+    assert(ret == 0);
+    *h2o_fd = socket(AF_INET, SOCK_STREAM, 0);
+    assert(*h2o_fd != -1);
+    ret = connect(*h2o_fd, (struct sockaddr *)&address, sizeof(address));
+    assert(ret == 0);
+    *peer_fd = accept(listener, NULL, NULL);
+    assert(*peer_fd != -1);
+    close(listener);
+    struct timeval timeout = {.tv_sec = 1};
+    ret = setsockopt(*peer_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    assert(ret == 0);
+}
+
+static h2o_socket_t *socket_lifecycle_import(h2o_loop_t *loop, int fd)
+{
+    h2o_socket_export_t info = {.fd = fd};
+    h2o_buffer_init(&info.input, &h2o_socket_buffer_prototype);
+    h2o_socket_t *sock = h2o_socket_import(loop, &info);
+    assert(sock != NULL);
+    return sock;
+}
+
+static int socket_lifecycle_export_and_dispose(h2o_socket_t *sock)
+{
+    h2o_socket_export_t info = {.fd = -1};
+    int ret = h2o_socket_export(sock, &info);
+    if (ret == 0)
+        h2o_socket_dispose_export(&info);
+    else
+        h2o_socket_close(sock);
+    return ret;
+}
+
+static void test_shutdown_write_and_reset(void)
+{
+    ok(h2o_socket_shutdown_write(NULL, socket_lifecycle_on_shutdown) == -1);
+
+    h2o_loop_t *loop = socket_lifecycle_create_loop();
+    int fd, peer_fd;
+
+    /* A queued write leaves shutdown pending; export must reject before its write assertion. */
+    socket_lifecycle_create_tcp_pair(&fd, &peer_fd);
+    h2o_socket_t *pending_sock = socket_lifecycle_import(loop, fd);
+    struct socket_lifecycle_test_ctx pending_ctx = {};
+    pending_sock->data = &pending_ctx;
+    h2o_iovec_t pending_payload = h2o_iovec_init(H2O_STRLIT("queued"));
+    ok(h2o_socket_write(pending_sock, &pending_payload, 1, socket_lifecycle_on_write) == 0);
+    ok(h2o_socket_shutdown_write(pending_sock, socket_lifecycle_on_shutdown) == 0);
+    ok(socket_lifecycle_export_and_dispose(pending_sock) == -1);
+    close(peer_fd);
+    socket_lifecycle_run_loop(loop);
+
+    socket_lifecycle_create_tcp_pair(&fd, &peer_fd);
+    h2o_socket_t *sock = socket_lifecycle_import(loop, fd);
+    struct socket_lifecycle_test_ctx ctx = {};
+    sock->data = &ctx;
+    h2o_socket_read_start(sock, socket_lifecycle_on_read);
+
+    h2o_iovec_t payload = h2o_iovec_init(H2O_STRLIT("hello"));
+    ok(h2o_socket_write(sock, &payload, 1, socket_lifecycle_on_write) == 0);
+    ok(h2o_socket_shutdown_write(sock, socket_lifecycle_on_shutdown) == 0);
+    ok(h2o_socket_shutdown_write(sock, socket_lifecycle_on_shutdown) == -1);
+    h2o_iovec_t rejected = h2o_iovec_init(H2O_STRLIT("late"));
+    ok(h2o_socket_write(sock, &rejected, 1, socket_lifecycle_on_rejected_write) == -1);
+    h2o_sendvec_t rejected_vec;
+    h2o_sendvec_init_raw(&rejected_vec, H2O_STRLIT("late"));
+    ok(h2o_socket_sendvec(sock, &rejected_vec, 1, 0, socket_lifecycle_on_rejected_write) == -1);
+
+    for (size_t i = 0; i != 100 && (ctx.write_count == 0 || ctx.shutdown_count == 0); ++i)
+        socket_lifecycle_run_loop(loop);
+    ok(ctx.write_count == 1);
+    ok(ctx.write_error == NULL);
+    ok(ctx.shutdown_count == 1);
+    ok(ctx.shutdown_error == NULL);
+    ok(ctx.rejected_write_count == 0);
+    ok(h2o_socket_shutdown_write(sock, socket_lifecycle_on_shutdown) == -1);
+
+    uint8_t received[8];
+    ok(recv(peer_fd, received, 5, MSG_WAITALL) == 5);
+    ok(memcmp(received, "hello", 5) == 0);
+    ok(recv(peer_fd, received, 1, 0) == 0);
+    ok(send(peer_fd, "response", 8, 0) == 8);
+    for (size_t i = 0; i != 100 && ctx.data_size == 0; ++i)
+        socket_lifecycle_run_loop(loop);
+    ok(ctx.data_size == 8);
+    ok(memcmp(ctx.data, "response", 8) == 0);
+
+    h2o_socket_read_stop(sock);
+    ok(socket_lifecycle_export_and_dispose(sock) == -1);
+    close(peer_fd);
+    socket_lifecycle_run_loop(loop);
+
+    /* With no queued write, shutdown is in flight until the asynchronous callback runs. */
+    socket_lifecycle_create_tcp_pair(&fd, &peer_fd);
+    h2o_socket_t *inflight_sock = socket_lifecycle_import(loop, fd);
+    struct socket_lifecycle_test_ctx inflight_ctx = {};
+    inflight_sock->data = &inflight_ctx;
+    ok(h2o_socket_shutdown_write(inflight_sock, socket_lifecycle_on_shutdown) == 0);
+    ok(socket_lifecycle_export_and_dispose(inflight_sock) == -1);
+    close(peer_fd);
+    socket_lifecycle_run_loop(loop);
+
+    socket_lifecycle_create_tcp_pair(&fd, &peer_fd);
+    sock = socket_lifecycle_import(loop, fd);
+    ok(send(peer_fd, "unread", 6, 0) == 6);
+    h2o_socket_close_reset(sock);
+    socket_lifecycle_run_loop(loop);
+    errno = 0;
+    ok(recv(peer_fd, received, sizeof(received), 0) == -1);
+    ok(errno == ECONNRESET);
+    close(peer_fd);
+
+    socket_lifecycle_destroy_loop(loop);
+}
+
 void test_lib__common__socket_c(void)
 {
     subtest("on_alpn_select", test_on_alpn_select);
@@ -243,4 +445,5 @@ void test_lib__common__socket_c(void)
     subtest("prepare_for_latency_optimization", test_prepare_for_latency_optimization);
     subtest("zerocopy_buffers", test_zerocopy_buffers);
     subtest("zerocopy_buffers_random", test_zerocopy_buffers_random);
+    subtest("shutdown_write_and_reset", test_shutdown_write_and_reset);
 }

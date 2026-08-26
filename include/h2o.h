@@ -52,6 +52,7 @@ extern "C" {
 #include "h2o/token.h"
 #include "h2o/url.h"
 #include "h2o/balancer.h"
+#include "h2o/capsule.h"
 #include "h2o/http2_common.h"
 #include "h2o/send_state.h"
 

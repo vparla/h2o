@@ -5,7 +5,7 @@ use IO::Socket::INET;
 use IPC::Open3;
 use IO::Select;
 use Test::More;
-use Time::HiRes qw(sleep time);
+use Time::HiRes qw(sleep);
 use t::Util;
 
 my $client_prog = bindir() . "/h2o-httpclient";
@@ -62,6 +62,8 @@ for my $proto (
             is $body, "hello", "origin received exactly the tunnel bytes";
         }
 
+        is read_until_blocked($client_stdout), "response", "received the resource response after client EOF";
+
         kill 'KILL', $client_pid;
         waitpid $client_pid, 0;
         kill 'KILL', $origin_pid;
@@ -97,6 +99,9 @@ sub spawn_origin {
             or die "failed to open result file:$!";
         print $fh $body;
         close $fh;
+        local $SIG{PIPE} = 'IGNORE';
+        syswrite $sock, "response";
+        close $sock;
         exit 0;
     }
     undef $listener;

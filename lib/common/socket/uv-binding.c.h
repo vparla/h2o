@@ -25,11 +25,13 @@ struct st_h2o_uv_socket_t {
     uv_handle_t *handle;
     uv_close_cb close_cb;
     h2o_timer_t write_cb_timer;
+    h2o_timer_t shutdown_cb_timer;
     union {
         struct {
             union {
                 uv_connect_t _creq;
                 uv_write_t _wreq;
+                uv_shutdown_t _sreq;
             };
         } stream;
         struct {
@@ -143,6 +145,7 @@ void do_dispose_socket(h2o_socket_t *_sock)
     struct st_h2o_uv_socket_t *sock = (struct st_h2o_uv_socket_t *)_sock;
     sock->super._cb.write = NULL; /* avoid the write callback getting called when closing the socket (#1249) */
     h2o_timer_unlink(&sock->write_cb_timer);
+    h2o_timer_unlink(&sock->shutdown_cb_timer);
     uv_close(sock->handle, free_sock);
 }
 
@@ -194,6 +197,37 @@ void do_read_stop(h2o_socket_t *_sock)
     default:
         h2o_fatal("unexpected handle type");
     }
+}
+
+static void on_uv_shutdown_complete(uv_shutdown_t *sreq, int status)
+{
+    struct st_h2o_uv_socket_t *sock = H2O_STRUCT_FROM_MEMBER(struct st_h2o_uv_socket_t, stream._sreq, sreq);
+    if (uv_is_closing(sock->handle))
+        return;
+    on_shutdown_write_complete(&sock->super, status == 0 ? NULL : h2o_socket_error_io);
+}
+
+static void on_call_shutdown_error(h2o_timer_t *timer)
+{
+    struct st_h2o_uv_socket_t *sock = H2O_STRUCT_FROM_MEMBER(struct st_h2o_uv_socket_t, shutdown_cb_timer, timer);
+    on_shutdown_write_complete(&sock->super, h2o_socket_error_io);
+}
+
+void do_shutdown_write(h2o_socket_t *_sock)
+{
+    struct st_h2o_uv_socket_t *sock = (struct st_h2o_uv_socket_t *)_sock;
+    if (sock->handle->type != UV_TCP || uv_shutdown(&sock->stream._sreq, (uv_stream_t *)sock->handle, on_uv_shutdown_complete) != 0)
+        h2o_timer_link(sock->handle->loop, 0, &sock->shutdown_cb_timer);
+}
+
+void do_close_reset(h2o_socket_t *_sock)
+{
+    struct st_h2o_uv_socket_t *sock = (struct st_h2o_uv_socket_t *)_sock;
+    int fd;
+    struct linger linger = {.l_onoff = 1, .l_linger = 0};
+
+    if (uv_fileno(sock->handle, (uv_os_fd_t *)&fd) == 0)
+        setsockopt(fd, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger));
 }
 
 static void on_call_write_success(h2o_timer_t *timer)
@@ -377,6 +411,7 @@ h2o_socket_t *h2o_uv_socket_create(uv_handle_t *handle, uv_close_cb close_cb)
     sock->close_cb = close_cb;
     sock->handle->data = sock;
     h2o_timer_init(&sock->write_cb_timer, on_call_write_success);
+    h2o_timer_init(&sock->shutdown_cb_timer, on_call_shutdown_error);
     ptls_log_init_conn_state(&sock->super._log_state, ptls_openssl_random_bytes, 0, NULL);
     return &sock->super;
 }

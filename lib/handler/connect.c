@@ -39,6 +39,14 @@ struct st_connect_handler_t {
 
 #define MAX_ADDRESSES_PER_FAMILY 4
 #define UDP_CHUNK_OVERHEAD 10 /* sufficient space to hold DATAGRAM capsule header (RFC 9297) and context ID of zero (RFC 9298) */
+#define UDP_DATAGRAM_CAPSULE_MAX_SIZE (64 * 1024)
+
+struct st_udp_capsule_decoder_t {
+    h2o_capsule_parser_t parser;
+    h2o_buffer_t *datagram;
+    void (*write_datagram)(void *ctx, h2o_iovec_t datagram);
+    void *write_ctx;
+};
 
 struct st_server_address_t {
     struct sockaddr *sa;
@@ -94,6 +102,10 @@ struct st_connect_generator_t {
      */
     unsigned read_closed : 1;
     /**
+     * set when the read side is being closed due to an error
+     */
+    unsigned read_error : 1;
+    /**
      * if socket has been closed
      */
     unsigned socket_closed : 1;
@@ -111,11 +123,12 @@ struct st_connect_generator_t {
         } tcp;
         struct {
             struct {
-                h2o_buffer_t *buf; /* for datagram fragments */
+                struct st_udp_capsule_decoder_t decoder;
                 h2o_timer_t delayed;
+                unsigned error : 1;
             } egress;
             struct {
-                char buf[UDP_CHUNK_OVERHEAD + 1500];
+                char *buf;
             } ingress;
             /**
              * if using draft-03 style encoding rather than RFC 9298
@@ -268,8 +281,8 @@ static void dispose_generator(struct st_connect_generator_t *self)
         if (self->tcp.recvbuf_detached != NULL)
             h2o_buffer_dispose(&self->tcp.recvbuf_detached);
     } else {
-        if (self->udp.egress.buf != NULL)
-            h2o_buffer_dispose(&self->udp.egress.buf);
+        if (self->udp.egress.decoder.datagram != NULL)
+            h2o_buffer_dispose(&self->udp.egress.decoder.datagram);
         h2o_timer_unlink(&self->udp.egress.delayed);
     }
     h2o_timer_unlink(&self->timeout);
@@ -293,9 +306,12 @@ static int close_socket(struct st_connect_generator_t *self)
     return send_inflight;
 }
 
-static void close_readwrite(struct st_connect_generator_t *self)
+static void close_readwrite(struct st_connect_generator_t *self, int is_error)
 {
     int send_inflight = 0;
+
+    if (is_error)
+        self->read_error = 1;
 
     if (self->sock != NULL)
         send_inflight = close_socket(self);
@@ -310,7 +326,7 @@ static void close_readwrite(struct st_connect_generator_t *self)
     if (!self->read_closed && !send_inflight) {
         h2o_timer_link(get_loop(self), 0, &self->timeout);
         self->read_closed = 1;
-        h2o_send(self->src_req, NULL, 0, H2O_SEND_STATE_FINAL);
+        h2o_send(self->src_req, NULL, 0, self->read_error ? H2O_SEND_STATE_ERROR : H2O_SEND_STATE_FINAL);
         return;
     }
 
@@ -327,7 +343,7 @@ static void on_io_timeout(h2o_timer_t *timer)
 {
     struct st_connect_generator_t *self = H2O_STRUCT_FROM_MEMBER(struct st_connect_generator_t, timeout, timer);
     H2O_PROBE_REQUEST0(CONNECT_IO_TIMEOUT, self->src_req);
-    close_readwrite(self);
+    close_readwrite(self, 1);
 }
 
 static void reset_io_timeout(struct st_connect_generator_t *self)
@@ -565,24 +581,36 @@ static void try_connect(struct st_connect_generator_t *self)
     } while (!(self->is_tcp ? tcp_start_connect : udp_connect)(self, server_address));
 }
 
+static void tcp_on_shutdown_write_complete(h2o_socket_t *_sock, const char *err)
+{
+    struct st_connect_generator_t *self = _sock->data;
+
+    if (err != NULL) {
+        H2O_PROBE_REQUEST(CONNECT_TCP_WRITE_ERROR, self->src_req, err);
+        close_readwrite(self, 1);
+        return;
+    }
+
+    reset_io_timeout(self);
+    if (self->read_closed)
+        close_readwrite(self, 0);
+}
+
 static void tcp_on_write_complete(h2o_socket_t *_sock, const char *err)
 {
     struct st_connect_generator_t *self = _sock->data;
 
     if (err != NULL) {
         H2O_PROBE_REQUEST(CONNECT_TCP_WRITE_ERROR, self->src_req, err);
-    }
-
-    /* until h2o_socket_t implements shutdown(SHUT_WR), do a bidirectional close when we close the write-side */
-    if (err != NULL || self->write_closed) {
-        close_readwrite(self);
+        close_readwrite(self, 1);
         return;
     }
 
     reset_io_timeout(self);
 
     h2o_buffer_consume(&self->tcp.sendbuf, self->tcp.sendbuf->size);
-    self->src_req->proceed_req(self->src_req, NULL);
+    if (!self->write_closed)
+        self->src_req->proceed_req(self->src_req, NULL);
 }
 
 static void tcp_do_write(struct st_connect_generator_t *self)
@@ -614,8 +642,13 @@ static int tcp_write(void *_self, int is_end_stream)
         self->write_closed = 1;
 
     /* write if the socket has been opened */
-    if (self->sock != NULL && !h2o_socket_is_writing(self->sock))
+    if (self->sock != NULL && !h2o_socket_is_writing(self->sock)) {
         tcp_do_write(self);
+        if (is_end_stream && h2o_socket_shutdown_write(self->sock, tcp_on_shutdown_write_complete) != 0) {
+            close_readwrite(self, 1);
+            return 1;
+        }
+    }
 
     return 0;
 }
@@ -631,11 +664,19 @@ static void tcp_on_read(h2o_socket_t *_sock, const char *err)
         h2o_iovec_t vec = h2o_iovec_init(self->sock->input->bytes, self->sock->input->size);
         H2O_PROBE_REQUEST(CONNECT_TCP_READ, self->src_req, vec.len);
         h2o_send(self->src_req, &vec, 1, H2O_SEND_STATE_IN_PROGRESS);
-    } else {
+    } else if (err == h2o_socket_error_closed) {
         H2O_PROBE_REQUEST(CONNECT_TCP_READ_ERROR, self->src_req, err);
+        if (self->write_closed) {
+            close_readwrite(self, 0);
+            return;
+        }
         /* unidirectional close is signalled using H2O_SEND_STATE_FINAL, but the write side remains open */
         self->read_closed = 1;
+        reset_io_timeout(self);
         h2o_send(self->src_req, NULL, 0, H2O_SEND_STATE_FINAL);
+    } else {
+        H2O_PROBE_REQUEST(CONNECT_TCP_READ_ERROR, self->src_req, err);
+        close_readwrite(self, 1);
     }
 }
 
@@ -651,7 +692,7 @@ static void tcp_on_proceed(h2o_generator_t *_self, h2o_req_t *req)
         h2o_socket_read_start(self->sock, tcp_on_read);
     } else {
         self->read_closed = 1;
-        h2o_send(self->src_req, NULL, 0, H2O_SEND_STATE_FINAL);
+        h2o_send(self->src_req, NULL, 0, self->read_error ? H2O_SEND_STATE_ERROR : H2O_SEND_STATE_FINAL);
     }
 }
 
@@ -708,46 +749,85 @@ static int tcp_start_connect(struct st_connect_generator_t *self, struct st_serv
     return 1;
 }
 
-static h2o_iovec_t udp_get_next_chunk(const char *start, size_t len, size_t *to_consume, int *skip)
+static const uint8_t udp_empty_datagram = 0;
+
+static int udp_decode_datagram_payload(h2o_iovec_t datagram, int is_draft03, h2o_iovec_t *payload)
 {
-    const uint8_t *bytes = (const uint8_t *)start;
-    const uint8_t *end = bytes + len;
-    uint64_t chunk_type, chunk_length;
+    const uint8_t *src = datagram.len != 0 ? (const uint8_t *)datagram.base : &udp_empty_datagram;
+    const uint8_t *end = src + datagram.len;
 
-    chunk_type = ptls_decode_quicint(&bytes, end);
-    if (chunk_type == UINT64_MAX)
-        return h2o_iovec_init(NULL, 0);
-    chunk_length = ptls_decode_quicint(&bytes, end);
-    if (chunk_length == UINT64_MAX)
-        return h2o_iovec_init(NULL, 0);
+    /* When using RFC 9298, the payload starts with a Context ID; drop anything other than UDP packets.
+     * TODO: propagate error when decoding fails? */
+    if (!is_draft03 && (ptls_decode_quicint(&src, end)) != 0)
+        return 0;
 
-    /* chunk is incomplete */
-    if (end - bytes < chunk_length)
-        return h2o_iovec_init(NULL, 0);
-
-    /*
-     * https://tools.ietf.org/html/draft-ietf-masque-connect-udp-03#section-6
-     * CONNECT-UDP Stream Chunks can be used to convey UDP payloads, by
-     * using a CONNECT-UDP Stream Chunk Type of UDP_PACKET (value 0x00).
-     */
-    *skip = chunk_type != 0;
-    *to_consume = (bytes + chunk_length) - (const uint8_t *)start;
-
-    return h2o_iovec_init(bytes, chunk_length);
+    *payload = h2o_iovec_init(src, end - src);
+    return 1;
 }
 
 static void udp_write_core(struct st_connect_generator_t *self, h2o_iovec_t datagram)
 {
-    const uint8_t *src = (const uint8_t *)datagram.base, *end = src + datagram.len;
-
-    /* When using RFC 9298, the payload starts with a Context ID; drop anything other than UDP packets.
-     * TODO: propagate error when decoding fails? */
-    if (!self->udp.is_draft03 && (ptls_decode_quicint(&src, end)) != 0)
+    h2o_iovec_t payload;
+    if (!udp_decode_datagram_payload(datagram, self->udp.is_draft03, &payload))
         return;
 
-    H2O_PROBE_REQUEST(CONNECT_UDP_WRITE, self->src_req, end - src);
-    while (send(h2o_socket_get_fd(self->sock), src, end - src, 0) == -1 && errno == EINTR)
+    H2O_PROBE_REQUEST(CONNECT_UDP_WRITE, self->src_req, payload.len);
+    while (send(h2o_socket_get_fd(self->sock), payload.base, payload.len, 0) == -1 && errno == EINTR)
         ;
+}
+
+static h2o_capsule_parser_callback_result_t udp_capsule_on_start(void *_decoder, uint64_t type, uint64_t length)
+{
+    if (type != 0)
+        return H2O_CAPSULE_PARSER_CALLBACK_SKIP;
+    if (length > UDP_DATAGRAM_CAPSULE_MAX_SIZE)
+        return H2O_CAPSULE_PARSER_CALLBACK_ERROR;
+    assert(((struct st_udp_capsule_decoder_t *)_decoder)->datagram->size == 0);
+    return H2O_CAPSULE_PARSER_CALLBACK_PROCESS;
+}
+
+static h2o_capsule_parser_callback_result_t udp_capsule_on_data(void *_decoder, uint64_t type, const uint8_t *src, size_t len)
+{
+    struct st_udp_capsule_decoder_t *decoder = _decoder;
+
+    assert(type == 0);
+    assert(decoder->datagram->size + len <= UDP_DATAGRAM_CAPSULE_MAX_SIZE);
+    h2o_buffer_append(&decoder->datagram, src, len);
+    return H2O_CAPSULE_PARSER_CALLBACK_PROCESS;
+}
+
+static h2o_capsule_parser_callback_result_t udp_capsule_on_end(void *_decoder, uint64_t type)
+{
+    struct st_udp_capsule_decoder_t *decoder = _decoder;
+
+    assert(type == 0);
+    decoder->write_datagram(decoder->write_ctx, h2o_iovec_init(decoder->datagram->bytes, decoder->datagram->size));
+    h2o_buffer_consume(&decoder->datagram, decoder->datagram->size);
+    return H2O_CAPSULE_PARSER_CALLBACK_PROCESS;
+}
+
+static const h2o_capsule_parser_callbacks_t udp_capsule_callbacks = {
+    udp_capsule_on_start,
+    udp_capsule_on_data,
+    udp_capsule_on_end,
+};
+
+static void udp_capsule_decoder_init(struct st_udp_capsule_decoder_t *decoder,
+                                     void (*write_datagram)(void *ctx, h2o_iovec_t datagram), void *write_ctx)
+{
+    *decoder = (struct st_udp_capsule_decoder_t){.write_datagram = write_datagram, .write_ctx = write_ctx};
+    h2o_buffer_init(&decoder->datagram, &h2o_socket_buffer_prototype);
+    h2o_capsule_parser_init(&decoder->parser, &udp_capsule_callbacks, decoder);
+}
+
+static void udp_capsule_decoder_dispose(struct st_udp_capsule_decoder_t *decoder)
+{
+    h2o_buffer_dispose(&decoder->datagram);
+}
+
+static void udp_write_capsule_datagram(void *_self, h2o_iovec_t datagram)
+{
+    udp_write_core(_self, datagram);
 }
 
 static void udp_write_stream_complete_delayed(h2o_timer_t *_timer)
@@ -755,42 +835,25 @@ static void udp_write_stream_complete_delayed(h2o_timer_t *_timer)
     struct st_connect_generator_t *self = H2O_STRUCT_FROM_MEMBER(struct st_connect_generator_t, udp.egress.delayed, _timer);
 
     if (self->write_closed) {
-        close_readwrite(self);
+        close_readwrite(self, self->udp.egress.error);
         return;
     }
 
     self->src_req->proceed_req(self->src_req, NULL);
 }
 
-static void udp_do_write_stream(struct st_connect_generator_t *self, h2o_iovec_t chunk)
+static void udp_do_write_stream(struct st_connect_generator_t *self, h2o_iovec_t chunk, int is_end_stream)
 {
-    int from_buf = 0;
-    size_t off = 0;
-
     reset_io_timeout(self);
 
-    if (self->udp.egress.buf->size != 0) {
-        from_buf = 1;
-        if (chunk.len != 0)
-            h2o_buffer_append(&self->udp.egress.buf, chunk.base, chunk.len);
-        chunk.base = self->udp.egress.buf->bytes;
-        chunk.len = self->udp.egress.buf->size;
-    }
-    do {
-        int skip = 0;
-        size_t to_consume;
-        h2o_iovec_t datagram = udp_get_next_chunk(chunk.base + off, chunk.len - off, &to_consume, &skip);
-        if (datagram.base == NULL)
-            break;
-        if (!skip)
-            udp_write_core(self, datagram);
-        off += to_consume;
-    } while (1);
-
-    if (from_buf) {
-        h2o_buffer_consume(&self->udp.egress.buf, off);
-    } else if (chunk.len != off) {
-        h2o_buffer_append(&self->udp.egress.buf, chunk.base + off, chunk.len - off);
+    const uint8_t empty = 0;
+    const uint8_t *src = chunk.len != 0 ? (const uint8_t *)chunk.base : &empty;
+    const uint8_t *end = src + chunk.len;
+    h2o_capsule_parser_result_t result =
+        h2o_capsule_parser_feed(&self->udp.egress.decoder.parser, &src, end, is_end_stream);
+    if (result != H2O_CAPSULE_PARSER_OK) {
+        self->udp.egress.error = 1;
+        self->write_closed = 1;
     }
 
     h2o_timer_link(get_loop(self), 0, &self->udp.egress.delayed);
@@ -812,13 +875,7 @@ static int udp_write_stream(void *_self, int is_end_stream)
     if (is_end_stream)
         self->write_closed = 1;
 
-    /* if the socket is not yet open, buffer input and return */
-    if (self->sock == NULL) {
-        h2o_buffer_append(&self->udp.egress.buf, chunk.base, chunk.len);
-        return 0;
-    }
-
-    udp_do_write_stream(self, chunk);
+    udp_do_write_stream(self, chunk, is_end_stream);
     return 0;
 }
 
@@ -835,13 +892,16 @@ static void udp_write_datagrams(h2o_req_t *_req, h2o_iovec_t *datagrams, size_t 
 static void udp_on_read(h2o_socket_t *_sock, const char *err)
 {
     struct st_connect_generator_t *self = _sock->data;
-    h2o_iovec_t payload =
-        h2o_iovec_init(self->udp.ingress.buf + UDP_CHUNK_OVERHEAD, sizeof(self->udp.ingress.buf) - UDP_CHUNK_OVERHEAD);
 
     if (err != NULL) {
-        close_readwrite(self);
+        close_readwrite(self, 1);
         return;
     }
+
+    if (self->udp.ingress.buf == NULL)
+        self->udp.ingress.buf =
+            h2o_mem_alloc_pool(&self->src_req->pool, char, UDP_CHUNK_OVERHEAD + UDP_DATAGRAM_CAPSULE_MAX_SIZE);
+    h2o_iovec_t payload = h2o_iovec_init(self->udp.ingress.buf + UDP_CHUNK_OVERHEAD, UDP_DATAGRAM_CAPSULE_MAX_SIZE);
 
     { /* read UDP packet, or return */
         ssize_t rret;
@@ -865,16 +925,12 @@ static void udp_on_read(h2o_socket_t *_sock, const char *err)
     } else {
         h2o_socket_read_stop(self->sock);
         h2o_timer_unlink(&self->timeout);
-        { /* prepend Datagram Capsule length */
-            uint8_t length_buf[8];
-            size_t length_len = quicly_encodev(length_buf, payload.len) - length_buf;
-            memcpy(payload.base - length_len, length_buf, length_len);
-            payload.base -= length_len;
-            payload.len += length_len;
-        }
-        /* prepend Datagram Capsule Type */
-        *--payload.base = 0;
-        payload.len += 1;
+        uint8_t header[H2O_CAPSULE_HEADER_MAX_SIZE];
+        size_t header_length = h2o_capsule_encode_header(header, 0, payload.len);
+        assert(header_length != 0 && payload.base - header_length >= self->udp.ingress.buf);
+        payload.base -= header_length;
+        payload.len += header_length;
+        memcpy(payload.base, header, header_length);
         assert(payload.base >= self->udp.ingress.buf);
         h2o_send(self->src_req, &payload, 1, H2O_SEND_STATE_IN_PROGRESS);
     }
@@ -890,7 +946,7 @@ static void udp_on_proceed(h2o_generator_t *_self, h2o_req_t *req)
         h2o_socket_read_start(self->sock, udp_on_read);
     } else {
         self->read_closed = 1;
-        h2o_send(self->src_req, NULL, 0, H2O_SEND_STATE_FINAL);
+        h2o_send(self->src_req, NULL, 0, self->read_error ? H2O_SEND_STATE_ERROR : H2O_SEND_STATE_FINAL);
     }
 }
 
@@ -898,7 +954,7 @@ static int udp_connect(struct st_connect_generator_t *self, struct st_server_add
 {
     int fd;
 
-    assert(self->udp.egress.buf->size == 0); /* the handler does not call `proceed_req` until the connection becomes ready */
+    assert(self->udp.egress.decoder.datagram->size == 0);
 
     H2O_PROBE_REQUEST(CONNECT_UDP_START, self->src_req, server_address->sa);
     /* connect */
@@ -1014,7 +1070,7 @@ static int on_req_core(struct st_connect_handler_t *handler, h2o_req_t *req, h2o
         h2o_buffer_init(&self->tcp.sendbuf, &h2o_socket_buffer_prototype);
     } else {
         self->super.proceed = udp_on_proceed;
-        h2o_buffer_init(&self->udp.egress.buf, &h2o_socket_buffer_prototype);
+        udp_capsule_decoder_init(&self->udp.egress.decoder, udp_write_capsule_datagram, self);
         self->udp.egress.delayed = (h2o_timer_t){.cb = udp_write_stream_complete_delayed};
         self->udp.is_draft03 = is_masque_draft03;
     }

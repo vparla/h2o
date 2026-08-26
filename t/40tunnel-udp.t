@@ -21,7 +21,7 @@ my $udp_server = do {
         Proto     => "udp",
     ) or die "failed to open UDP socket:$!";
     my $guard = spawn_forked(sub {
-        while (my $peer = $sock->recv(my $datagram, 1500)) {
+        while (my $peer = $sock->recv(my $datagram, 65535)) {
             $sock->send($datagram, 0, $peer);
         }
     });
@@ -104,6 +104,15 @@ my $tunnel_port = empty_port({
     proto => "udp",
 });
 
+sub encode_quicint {
+    my $value = shift;
+    die "value is too large for this test's QUIC variable-length integer encoder"
+        if $value < 0 || $value > 0x3fffffff;
+    return pack("C", $value) if $value < 64;
+    return pack("n", $value | 0x4000) if $value < 16384;
+    return pack("N", $value | 0x80000000);
+}
+
 subtest "udp-draft03" => sub {
     for (
         ["h1", "-2 0 -x http://127.0.0.1:@{[$tunnel_server->{port}]}", 0],
@@ -116,33 +125,40 @@ subtest "udp-draft03" => sub {
         my $cmd = "$client_prog -k -m CONNECT-UDP $args 127.0.0.1:@{[$udp_server->{port}]}";
         doit($name, $cmd, 200, sub {
             my $payload = shift;
-            "\0". chr(length $payload) . $payload; # only supports payload up to 63 bytes
+            encode_quicint(0) . encode_quicint(length $payload) . $payload;
         });
     }
 };
 
 subtest "udp-rfc9298" => sub {
+    my $to_capsule = sub {
+        my $payload = shift;
+        encode_quicint(0) . encode_quicint(1 + length $payload) . "\0" . $payload;
+    };
     my $doit = sub {
         my ($server, $path_prefix) = @_;
         for (
             ["h1", "-2 0 -m GET http://127.0.0.1:@{[$server->{port}]}$path_prefix", 101],
             ["h1s", "-2 0 -m GET https://127.0.0.1:@{[$server->{tls_port}]}$path_prefix", 101],
             ["h2", "-2 100 -m CONNECT https://127.0.0.1:@{[$server->{tls_port}]}$path_prefix", 200],
-            ["h3", "-3 100 -m CONNECT https://127.0.0.1:@{[$server->{quic_port}]}$path_prefix", 200],
+            ["h3", "-3 100 -m CONNECT https://127.0.0.1:@{[$server->{quic_port}]}$path_prefix", 200,
+             [("0123456789abcdef" x 75)]],
             ["h3+-X", "-3 100 -X $tunnel_port -m CONNECT https://127.0.0.1:@{[$server->{quic_port}]}$path_prefix", 200],
         ) {
-            my ($name, $args_url_prefix, $status_expected) = @$_;
+            my ($name, $args_url_prefix, $status_expected, $payloads) = @$_;
             plan skip_all => "proxy cannot forward connect-udp over H3"
                 if $path_prefix ne '' && $args_url_prefix =~ /^-3 /;
             my $cmd = "$client_prog --upgrade connect-udp -k $args_url_prefix/.well-known/masque/udp/127.0.0.1/@{[$udp_server->{port}]}/";
-            doit($name, $cmd, $status_expected, sub {
-                my $payload = shift;
-                "\0" . chr(1 + length $payload) . "\0" . $payload; # only supports payload up to 63 bytes
-            });
+            doit($name, $cmd, $status_expected, $to_capsule, $payloads);
         }
     };
     subtest "direct" => sub {
         $doit->($tunnel_server, "");
+    };
+    subtest "h2-stream-over-mtu" => sub {
+        my $payload = ("0123456789abcdef" x 128);
+        my $cmd = "$client_prog --upgrade connect-udp -k -2 100 -m CONNECT https://127.0.0.1:@{[$tunnel_server->{tls_port}]}/.well-known/masque/udp/127.0.0.1/@{[$udp_server->{port}]}/";
+        doit("2048-byte-datagram", $cmd, 200, $to_capsule, [$payload]);
     };
     subtest "via-proxy" => sub {
         for my $path_prefix (qw(/h1 /h1s /h2 /h3)) {
@@ -175,7 +191,7 @@ subtest "udp-rfc9298" => sub {
 };
 
 sub doit {
-    my ($name, $cmd, $status_expected, $to_capsule) = @_;
+    my ($name, $cmd, $status_expected, $to_capsule, $payloads) = @_;
 
     my $use_sock = !!($cmd =~ /(^| )-X /s);
 
@@ -198,9 +214,9 @@ sub doit {
                 is $resp, "$mess\n", "got UDP echo";
             }
         } else {
-            # H1,H2: write from both stdin and UDP socket, but all the responses are sent to the stream
-            print $client $to_capsule->("hello");
-            print $client $to_capsule->("world");
+            # Capsule mode: write datagrams on stdin and read the encoded responses from stdout.
+            $payloads ||= ["hello", "world"];
+            print $client $to_capsule->($_) for @$payloads;
             flush $client;
             sleep 0.5;
             undef $client;
@@ -210,8 +226,8 @@ sub doit {
                 local $/;
                 <$fh>;
             };
-            my $resp_expected = $to_capsule->("hello") . $to_capsule->("world");
-            like $resp, qr{^HTTP/[0-9.]+ $status_expected.*\n\n$resp_expected$}s, "got capsule echos";
+            my $resp_expected = join "", map { $to_capsule->($_) } @$payloads;
+            like $resp, qr{^HTTP/[0-9.]+ $status_expected.*\n\n\Q$resp_expected\E$}s, "got capsule echos";
         }
     };
 }

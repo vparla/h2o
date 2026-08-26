@@ -131,6 +131,7 @@ struct st_h2o_socket_ssl_t {
     struct {
         unsigned inflight : 1;
         unsigned sock_is_closed : 1;
+        unsigned sock_is_reset : 1;
         ptls_buffer_t ptls_wbuf;
     } async;
 };
@@ -159,6 +160,8 @@ static size_t generate_tls_records(h2o_socket_t *sock, h2o_iovec_t **bufs, size_
 static void do_dispose_socket(h2o_socket_t *sock);
 static void report_early_write_error(h2o_socket_t *sock);
 static void do_write(h2o_socket_t *sock, h2o_iovec_t *bufs, size_t bufcnt);
+static void do_shutdown_write(h2o_socket_t *sock);
+static void do_close_reset(h2o_socket_t *sock);
 static void do_read_start(h2o_socket_t *sock);
 static void do_read_stop(h2o_socket_t *sock);
 static int do_export(h2o_socket_t *_sock, h2o_socket_export_t *info);
@@ -174,6 +177,7 @@ static void *zerocopy_buffers_release(struct st_h2o_socket_zerocopy_buffers_t *b
 static const char *decode_ssl_input(h2o_socket_t *sock);
 static size_t flatten_sendvec(h2o_socket_t *sock, h2o_sendvec_t *sendvec);
 static void on_write_complete(h2o_socket_t *sock, const char *err);
+static void on_shutdown_write_complete(h2o_socket_t *sock, const char *err);
 
 h2o_buffer_mmap_settings_t h2o_socket_buffer_mmap_settings = {
     32 * 1024 * 1024, /* 32MB, should better be greater than max frame size of HTTP2 for performance reasons */
@@ -583,9 +587,19 @@ void h2o_socket_dispose_export(h2o_socket_export_t *info)
     info->fd = -1;
 }
 
+enum shutdown_write_state {
+    SHUTDOWN_WRITE_STATE_OPEN,
+    SHUTDOWN_WRITE_STATE_PENDING,
+    SHUTDOWN_WRITE_STATE_INFLIGHT,
+    SHUTDOWN_WRITE_STATE_COMPLETE
+};
+
 int h2o_socket_export(h2o_socket_t *sock, h2o_socket_export_t *info)
 {
     static h2o_buffer_prototype_t nonpooling_prototype;
+
+    if (sock->_shutdown_write.state != SHUTDOWN_WRITE_STATE_OPEN)
+        return -1;
 
     assert(sock->_zerocopy == NULL);
     assert(!h2o_socket_is_writing(sock));
@@ -635,6 +649,42 @@ void h2o_socket_close(h2o_socket_t *sock)
         }
         shutdown_ssl(sock, 0);
     }
+}
+
+void h2o_socket_close_reset(h2o_socket_t *sock)
+{
+    do_close_reset(sock);
+    if (sock->ssl != NULL && sock->ssl->async.inflight) {
+        sock->ssl->async.sock_is_closed = 1;
+        sock->ssl->async.sock_is_reset = 1;
+        return;
+    }
+    dispose_socket(sock, 0);
+}
+
+static void start_shutdown_write(h2o_socket_t *sock)
+{
+    assert(sock->_shutdown_write.state == SHUTDOWN_WRITE_STATE_PENDING);
+    assert(!h2o_socket_is_writing(sock));
+    sock->_shutdown_write.state = SHUTDOWN_WRITE_STATE_INFLIGHT;
+    do_shutdown_write(sock);
+}
+
+int h2o_socket_shutdown_write(h2o_socket_t *sock, h2o_socket_cb cb)
+{
+    int fd, socket_type;
+    socklen_t socket_type_size = sizeof(socket_type);
+
+    if (sock == NULL || sock->_shutdown_write.state != SHUTDOWN_WRITE_STATE_OPEN || sock->ssl != NULL || cb == NULL ||
+        (fd = h2o_socket_get_fd(sock)) == -1 ||
+        getsockopt(fd, SOL_SOCKET, SO_TYPE, &socket_type, &socket_type_size) != 0 || socket_type != SOCK_STREAM)
+        return -1;
+
+    sock->_shutdown_write.state = SHUTDOWN_WRITE_STATE_PENDING;
+    sock->_shutdown_write.cb = cb;
+    if (!h2o_socket_is_writing(sock))
+        start_shutdown_write(sock);
+    return 0;
 }
 
 static uint16_t calc_suggested_tls_payload_size(h2o_socket_t *sock, uint16_t suggested_tls_record_size)
@@ -908,7 +958,7 @@ size_t flatten_sendvec(h2o_socket_t *sock, h2o_sendvec_t *sendvec)
     return len;
 }
 
-void h2o_socket_write(h2o_socket_t *sock, h2o_iovec_t *bufs, size_t bufcnt, h2o_socket_cb cb)
+int h2o_socket_write(h2o_socket_t *sock, h2o_iovec_t *bufs, size_t bufcnt, h2o_socket_cb cb)
 {
     SOCKET_PROBE(WRITE, sock, bufs, bufcnt, cb);
     H2O_LOG_SOCK(write, sock, {
@@ -919,6 +969,9 @@ void h2o_socket_write(h2o_socket_t *sock, h2o_iovec_t *bufs, size_t bufcnt, h2o_
         PTLS_LOG_ELEMENT_UNSIGNED(bufcnt, bufcnt);
         PTLS_LOG_ELEMENT_PTR(cb, cb);
     });
+
+    if (sock->_shutdown_write.state != SHUTDOWN_WRITE_STATE_OPEN)
+        return -1;
 
     assert(sock->_cb.write == NULL);
     assert(sock->_cb.write_flags == 0);
@@ -933,10 +986,14 @@ void h2o_socket_write(h2o_socket_t *sock, h2o_iovec_t *bufs, size_t bufcnt, h2o_
     }
 
     do_write(sock, bufs, bufcnt);
+    return 0;
 }
 
-void h2o_socket_sendvec(h2o_socket_t *sock, h2o_sendvec_t *vecs, size_t cnt, unsigned flags, h2o_socket_cb cb)
+int h2o_socket_sendvec(h2o_socket_t *sock, h2o_sendvec_t *vecs, size_t cnt, unsigned flags, h2o_socket_cb cb)
 {
+    if (sock->_shutdown_write.state != SHUTDOWN_WRITE_STATE_OPEN)
+        return -1;
+
     assert(sock->_cb.write == NULL);
     assert(sock->_cb.write_flags == 0);
     assert(sock->_write_buf.flattened == NULL);
@@ -944,8 +1001,10 @@ void h2o_socket_sendvec(h2o_socket_t *sock, h2o_sendvec_t *vecs, size_t cnt, uns
     sock->_cb.write = cb;
     sock->_cb.write_flags = flags;
 
-    if (cnt == 0)
-        return do_write(sock, NULL, 0);
+    if (cnt == 0) {
+        do_write(sock, NULL, 0);
+        return 0;
+    }
 
     h2o_iovec_t bufs[cnt];
     size_t pull_index = SIZE_MAX;
@@ -968,21 +1027,22 @@ void h2o_socket_sendvec(h2o_socket_t *sock, h2o_sendvec_t *vecs, size_t cnt, uns
 #if !H2O_USE_LIBUV
         if (pull_index == cnt - 1 && vecs[pull_index].callbacks != NULL &&
             do_write_with_sendvec(sock, bufs, cnt - 1, vecs + pull_index))
-            return;
+            return 0;
 #endif
         /* Load the vector onto memory now. */
         size_t pulllen = flatten_sendvec(sock, &vecs[pull_index]);
         if (pulllen == SIZE_MAX) {
             report_early_write_error(sock);
-            return;
+            return 0;
         }
         bufs[pull_index] = h2o_iovec_init(sock->_write_buf.flattened, pulllen);
     }
 
     do_write(sock, bufs, cnt);
+    return 0;
 }
 
-void on_write_complete(h2o_socket_t *sock, const char *err)
+static void on_write_complete(h2o_socket_t *sock, const char *err)
 {
     h2o_socket_cb cb;
 
@@ -992,6 +1052,17 @@ void on_write_complete(h2o_socket_t *sock, const char *err)
     cb = sock->_cb.write;
     sock->_cb.write = NULL;
     sock->_cb.write_flags = 0;
+    if (sock->_shutdown_write.state == SHUTDOWN_WRITE_STATE_PENDING)
+        start_shutdown_write(sock);
+    cb(sock, err);
+}
+
+static void on_shutdown_write_complete(h2o_socket_t *sock, const char *err)
+{
+    assert(sock->_shutdown_write.state == SHUTDOWN_WRITE_STATE_INFLIGHT);
+    h2o_socket_cb cb = sock->_shutdown_write.cb;
+    sock->_shutdown_write.cb = NULL;
+    sock->_shutdown_write.state = SHUTDOWN_WRITE_STATE_COMPLETE;
     cb(sock, err);
 }
 
@@ -1596,7 +1667,10 @@ static void on_handshake_complete(h2o_socket_t *sock, const char *err)
 
     assert(!sock->ssl->async.inflight);
     if (sock->ssl->async.sock_is_closed) {
-        shutdown_ssl(sock, NULL);
+        if (sock->ssl->async.sock_is_reset)
+            dispose_socket(sock, NULL);
+        else
+            shutdown_ssl(sock, NULL);
         return;
     }
     if (err == NULL) {
