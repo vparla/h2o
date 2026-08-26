@@ -12,7 +12,7 @@ import sys
 import time
 
 
-RESOURCE_HOST = "mock-tcp-private-resource"
+RESOURCE_HOST = "mock-private-resource"
 RESOURCE_IP = "172.31.0.10"
 RESOURCE_PORT = 9443
 RESOURCE_UDP_PORT = 9444
@@ -61,9 +61,19 @@ def assert_client_isolated():
     except OSError:
         pass
     else:
-        fail("client reached the private resource address directly")
+        fail("client reached the private TCP resource address directly")
 
-    print("ok - client cannot resolve or directly reach the private resource")
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+            udp.settimeout(1)
+            udp.sendto(b"isolation-probe", (RESOURCE_IP, RESOURCE_UDP_PORT))
+            udp.recvfrom(64)
+    except OSError:
+        pass
+    else:
+        fail("client reached the private UDP resource address directly")
+
+    print("ok - client cannot resolve or directly reach the private TCP or UDP resource")
 
 
 def connect_options(protocol):

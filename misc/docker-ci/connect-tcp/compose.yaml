@@ -45,7 +45,7 @@ services:
     mem_limit: 512m
     cpus: 2.0
     depends_on:
-      mock-tcp-private-resource:
+      mock-private-resource:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "python3", "-c", "import socket; socket.create_connection(('127.0.0.1', 8080), 1).close()"]
@@ -53,7 +53,7 @@ services:
       timeout: 2s
       retries: 30
 
-  mock-tcp-private-resource:
+  mock-private-resource:
     <<: *runtime
     build:
       context: ../../..

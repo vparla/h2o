@@ -87,7 +87,7 @@ record_result()
     else
         outcome=fail
     fi
-    printf '{"commit":"%s","gate":"%s","duration_seconds":%s,"result":"%s","images":{"client":"%s","proxy":"%s","mock-tcp-private-resource":"%s"}}\n' \
+    printf '{"commit":"%s","gate":"%s","duration_seconds":%s,"result":"%s","images":{"client":"%s","proxy":"%s","mock-private-resource":"%s"}}\n' \
         "$(json_escape "$commit")" "$(json_escape "$gate")" "$duration" "$outcome" "$(json_escape "$client_digest")" \
         "$(json_escape "$proxy_digest")" "$(json_escape "$resource_digest")" >"$result"
     if [ "$status" -eq 0 ]; then
@@ -156,7 +156,7 @@ done
 
 client=$(docker compose -p "$project" -f "$compose_file" ps --quiet client)
 proxy=$(docker compose -p "$project" -f "$compose_file" ps --quiet proxy)
-resource=$(docker compose -p "$project" -f "$compose_file" ps --quiet mock-tcp-private-resource)
+resource=$(docker compose -p "$project" -f "$compose_file" ps --quiet mock-private-resource)
 [ "$(docker inspect --format '{{len .NetworkSettings.Networks}}' "$client")" -eq 1 ]
 [ "$(docker inspect --format '{{len .NetworkSettings.Networks}}' "$proxy")" -eq 2 ]
 [ "$(docker inspect --format '{{len .NetworkSettings.Networks}}' "$resource")" -eq 1 ]
