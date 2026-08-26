@@ -74,8 +74,10 @@ coverage:
 		TEST_ENV='SKIP_PROG_EXISTS=1 EXPECTED_SERVER_FEATURES=$(SERVER_FEATURES_UBUNTU2404) LLVM_PROFILE_FILE=/home/ci/profraw/%c%p-%m.profraw $(TEST_ENV)' \
 		TMP_SIZE='$(TMP_SIZE)'
 
+export CONNECT_TCP_ARTIFACT_DIR
+check-connect-tcp-docker: export CONNECT_TCP_GATE = make -f misc/docker-ci/check.mk check-connect-tcp-docker
 check-connect-tcp-docker:
-	CONNECT_TCP_ARTIFACT_DIR='$(CONNECT_TCP_ARTIFACT_DIR)' CONNECT_TCP_GATE='make -f misc/docker-ci/check.mk check-connect-tcp-docker' sh $(CURDIR)/misc/docker-ci/connect-tcp/check.sh
+	sh $(CURDIR)/misc/docker-ci/connect-tcp/check.sh
 
 _coverage_report:
 	llvm-profdata merge -sparse -o h2o.profdata /home/ci/profraw/*.profraw
