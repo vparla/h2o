@@ -131,6 +131,7 @@ struct st_h2o_socket_ssl_t {
     struct {
         unsigned inflight : 1;
         unsigned sock_is_closed : 1;
+        unsigned sock_is_reset : 1;
         ptls_buffer_t ptls_wbuf;
     } async;
 };
@@ -653,7 +654,12 @@ void h2o_socket_close(h2o_socket_t *sock)
 void h2o_socket_close_reset(h2o_socket_t *sock)
 {
     do_close_reset(sock);
-    h2o_socket_close(sock);
+    if (sock->ssl != NULL && sock->ssl->async.inflight) {
+        sock->ssl->async.sock_is_closed = 1;
+        sock->ssl->async.sock_is_reset = 1;
+        return;
+    }
+    dispose_socket(sock, 0);
 }
 
 static void start_shutdown_write(h2o_socket_t *sock)
@@ -1661,7 +1667,10 @@ static void on_handshake_complete(h2o_socket_t *sock, const char *err)
 
     assert(!sock->ssl->async.inflight);
     if (sock->ssl->async.sock_is_closed) {
-        shutdown_ssl(sock, NULL);
+        if (sock->ssl->async.sock_is_reset)
+            dispose_socket(sock, NULL);
+        else
+            shutdown_ssl(sock, NULL);
         return;
     }
     if (err == NULL) {

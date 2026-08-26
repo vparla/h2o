@@ -6,6 +6,7 @@ import os
 import re
 import select
 import socket
+import ssl
 import subprocess
 import sys
 import time
@@ -123,27 +124,19 @@ def assert_resource_half_close_and_reset():
     # Leave data unread by the resource so that SO_LINGER produces a deterministic reset instead of racing with a clean FIN.
     request = b"MODE rst reset-h1\n" + b"x" * (128 * 1024)
     with socket.create_connection((PROXY_HOST, 8080), timeout=20) as conn:
-        conn.sendall(
-            f"CONNECT {RESOURCE_HOST}:{RESOURCE_PORT} HTTP/1.1\r\nHost: {RESOURCE_HOST}:{RESOURCE_PORT}\r\n\r\n".encode()
-        )
-        response = bytearray()
-        while b"\r\n\r\n" not in response:
-            chunk = conn.recv(4096)
-            if not chunk:
-                fail("h1 CONNECT closed before returning response headers")
-            response.extend(chunk)
-        if re.match(rb"^HTTP/1\.[01] 200(?: |\r)", response) is None:
-            fail("h1 CONNECT did not return 200 before the resource reset")
-        try:
-            conn.sendall(request)
-            conn.shutdown(socket.SHUT_WR)
-            while conn.recv(65536):
-                pass
-        except (ConnectionResetError, BrokenPipeError):
-            pass
-        else:
-            fail("h1 treated a resource reset as a clean FIN")
-    print("ok - h1 propagates a resource reset as failure")
+        assert_h1_reset_after_connect(conn, request, "h1")
+
+    request = b"MODE rst reset-h1-tls\n" + b"x" * (128 * 1024)
+    tls_context = ssl.create_default_context()
+    tls_context.check_hostname = False
+    tls_context.verify_mode = ssl.CERT_NONE
+    tls_context.set_alpn_protocols(["http/1.1"])
+    with socket.create_connection((PROXY_HOST, 8443), timeout=20) as raw_conn:
+        with tls_context.wrap_socket(raw_conn, server_hostname=PROXY_HOST, suppress_ragged_eofs=False) as conn:
+            if conn.selected_alpn_protocol() != "http/1.1":
+                fail("https h1 CONNECT did not negotiate http/1.1")
+            assert_h1_reset_after_connect(conn, request, "https h1", tls=True)
+    print("ok - h1 propagates a resource reset as failure over cleartext and TLS")
 
     for protocol in ("h2", "h3"):
         request = f"MODE rst reset-{protocol}\n".encode() + b"x" * (128 * 1024)
@@ -155,9 +148,36 @@ def assert_resource_half_close_and_reset():
             f"{RESOURCE_HOST}:{RESOURCE_PORT}",
         ]
         completed = subprocess.run(argv, input=request, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+        status_line = completed.stderr.splitlines()[0] if completed.stderr else b""
+        if re.match(rb"^HTTP/\S+ 200(?: |$)", status_line) is None:
+            fail(f"{protocol} reset test did not establish CONNECT", completed)
         if completed.returncode == 0:
             fail(f"{protocol} treated a resource reset as a clean FIN", completed)
         print(f"ok - {protocol} propagates a resource reset as failure")
+
+
+def assert_h1_reset_after_connect(conn, request, label, tls=False):
+    conn.sendall(f"CONNECT {RESOURCE_HOST}:{RESOURCE_PORT} HTTP/1.1\r\nHost: {RESOURCE_HOST}:{RESOURCE_PORT}\r\n\r\n".encode())
+    response = bytearray()
+    while b"\r\n\r\n" not in response:
+        chunk = conn.recv(4096)
+        if not chunk:
+            fail(f"{label} CONNECT closed before returning response headers")
+        response.extend(chunk)
+    if re.match(rb"^HTTP/1\.[01] 200(?: |\r)", response) is None:
+        fail(f"{label} CONNECT did not return 200 before the resource reset")
+
+    try:
+        conn.sendall(request)
+        if not tls:
+            conn.shutdown(socket.SHUT_WR)
+        while conn.recv(65536):
+            pass
+    except ssl.SSLZeroReturnError:
+        fail(f"{label} treated a resource reset as a clean TLS EOF")
+    except (ssl.SSLError, ConnectionResetError, BrokenPipeError):
+        return
+    fail(f"{label} treated a resource reset as a clean FIN")
 
 
 def wait_for_resource_record(session, timeout=5):
